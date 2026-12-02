@@ -1,24 +1,11 @@
-import * as React from "react";
-import * as ReactJSX from "react/jsx-runtime";
 import { DefaultToolRenderer } from "./builtin/DefaultToolRenderer";
+import { SeoPurchaseRenderer } from "./builtin/SeoPurchaseRenderer";
+import { SeoReportRenderer } from "./builtin/SeoReportRenderer";
 import { builtinPluginHost } from "./host";
+import { exposeReactGlobals } from "./reactGlobals";
 import { registerToolRenderer } from "./registry";
 
 let builtinsRegistered = false;
-
-declare global {
-  interface Window {
-    __OCTOP_REACT__?: typeof React;
-    __OCTOP_JSX__?: typeof ReactJSX;
-  }
-}
-
-/** Expose React for plugin ESM blobs (no bundler import map). */
-function exposeReactGlobals(): void {
-  if (typeof window === "undefined") return;
-  window.__OCTOP_REACT__ = React;
-  window.__OCTOP_JSX__ = ReactJSX;
-}
 
 /** Register first-party fallback renderer once. */
 export function ensureBuiltinToolRenderers(): void {
@@ -29,6 +16,26 @@ export function ensureBuiltinToolRenderers(): void {
     id: "default",
     pluginId: "builtin",
     component: DefaultToolRenderer,
+  });
+  registerToolRenderer({
+    id: "seo_report",
+    pluginId: "builtin",
+    tools: ["seo_save_report", "seo_save_evidence_report"],
+    component: SeoReportRenderer,
+  });
+  registerToolRenderer({
+    id: "seo_purchase",
+    pluginId: "builtin",
+    tools: [
+      "seo_propose_research",
+      "seo_propose_serp",
+      "seo_propose_competitor_lookup",
+      "seo_propose_rank_check",
+      "seo_propose_ai_check",
+      "seo_propose_prompt_lookup",
+      "seo_propose_brand_lookup",
+    ],
+    component: SeoPurchaseRenderer,
   });
   void builtinPluginHost;
 }

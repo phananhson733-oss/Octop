@@ -448,7 +448,7 @@ export default function DesktopPanel({
         message.warning(
           t(
             "remoteDesktop.connectDisabledPerms",
-            "请先在系统设置中开启屏幕录制与辅助功能权限，然后重启 Octop",
+            "请先在系统设置中开启屏幕录制与辅助功能权限，然后重启 GGwork",
           ),
         );
         return;
@@ -858,7 +858,7 @@ export default function DesktopPanel({
             >
               {t(
                 "common.askOctopHint",
-                "若安装失败，可复制下方错误信息发给 Octop 排查。",
+                "若安装失败，可复制下方错误信息发给 GGwork 排查。",
               )}
             </div>
           </div>
@@ -996,7 +996,7 @@ export default function DesktopPanel({
   const pageTitle = t("nav.remoteDesktop", "远程桌面");
   const pageSubtitle = t(
     "pageShell.desktop.subtitle",
-    "查看并操控 Octop 主机操作系统桌面",
+    "查看并操控 GGwork 主机操作系统桌面，远程完成桌面操作",
   );
   const setupMascot = <OctopEmptyMascot />;
 
@@ -1042,13 +1042,21 @@ export default function DesktopPanel({
         onClick: () => void refreshEnv(),
         icon: <RefreshCw size={14} />,
         loading: envLoading,
-        type: "default" as const,
+        type: envReady ? ("default" as const) : ("primary" as const),
       }
     : {
         label: t("remoteDesktop.checkInstallShort", "检查"),
         onClick: openEnvModal,
-        icon: <Monitor size={14} />,
-        type: "default" as const,
+        icon:
+          envReady && !envLoading ? (
+            <CheckCircle2
+              size={14}
+              style={{ color: "var(--fn-color-success,#52c41a)" }}
+            />
+          ) : (
+            <Monitor size={14} />
+          ),
+        type: envReady ? ("default" as const) : ("primary" as const),
         title: t("remoteDesktop.checkInstallTip"),
       };
 
@@ -1057,12 +1065,13 @@ export default function DesktopPanel({
     onClick: handleConnect,
     icon: <PlugZap size={14} />,
     disabled: !envReady,
+    type: envReady ? ("primary" as const) : ("default" as const),
     title: envReady
       ? undefined
       : needsMacPermissions
       ? t(
           "remoteDesktop.connectDisabledPerms",
-          "请先在系统设置中开启屏幕录制与辅助功能权限，然后重启 Octop",
+          "请先在系统设置中开启屏幕录制与辅助功能权限，然后重启 GGwork",
         )
       : t("remoteDesktop.connectDisabled"),
   };
@@ -1157,7 +1166,10 @@ export default function DesktopPanel({
                         "remoteDesktop.macPermissionsTitle",
                         "需要 macOS 系统权限",
                       )
-                    : t("remoteDesktop.subtitle", "控制 Octop 主机操作系统桌面")
+                    : t(
+                        "remoteDesktop.subtitle",
+                        "控制 GGwork 主机操作系统桌面",
+                      )
                 }
                 description={
                   envReady
@@ -1210,7 +1222,7 @@ export default function DesktopPanel({
                         {
                           label: t(
                             "remoteDesktop.macPermStep3",
-                            "重启 Octop（octop run），再回到本页点击「重新检测」",
+                            "重启 GGwork（octop run），再回到本页点击「重新检测」",
                           ),
                         },
                       ]
@@ -1235,8 +1247,10 @@ export default function DesktopPanel({
                         },
                       ]
                 }
-                primaryAction={checkGuideAction}
-                secondaryAction={connectGuideAction}
+                primaryAction={envReady ? connectGuideAction : checkGuideAction}
+                secondaryAction={
+                  envReady ? checkGuideAction : connectGuideAction
+                }
                 extraAction={uninstallGuideAction}
               />
             )

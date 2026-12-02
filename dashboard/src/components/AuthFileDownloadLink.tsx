@@ -12,6 +12,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { requestBlob } from "../api/request";
+import { saveBlobAsFile } from "../utils/saveBlobAsFile";
 import { isDataUrl, needsAuthBlobFetch } from "../utils/toolMediaBlocks";
 
 import { message as antMessage } from "@/utils/antdMessage";
@@ -62,24 +63,24 @@ export function isAuthDownloadHref(href: string | undefined | null): boolean {
 
 export async function downloadAuthFile(
   url: string,
-  options?: { filename?: string },
+  options?: {
+    filename?: string;
+    /** Bytes received so far; ``total`` is 0 when the size is unknown. */
+    onProgress?: (loaded: number, total: number) => void;
+  },
 ): Promise<void> {
   let blob: Blob;
   if (isDataUrl(url)) {
     const res = await fetch(url);
     blob = await res.blob();
   } else {
-    blob = await requestBlob(apiPathForBlobFetch(url));
+    blob = await requestBlob(apiPathForBlobFetch(url), {}, options?.onProgress);
   }
 
-  const objUrl = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = objUrl;
-  a.download = options?.filename || filenameFromUrl(url) || "download";
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(objUrl), 100);
+  await saveBlobAsFile(
+    blob,
+    options?.filename || filenameFromUrl(url) || "download",
+  );
 }
 
 const defaultLinkStyle: CSSProperties = {

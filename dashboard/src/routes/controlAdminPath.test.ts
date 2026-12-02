@@ -6,7 +6,12 @@ import {
   pathPermissionKeys,
   PERM,
 } from "../utils/permissions";
-import { isWorkbenchPath, resolveSelectedKey, routeConfigs } from "./index";
+import {
+  isWorkbenchPath,
+  resolveSelectedKey,
+  routeConfigs,
+  routeNavKey,
+} from "./index";
 
 describe("pathPermissionKeys", () => {
   it("matches workbench and legacy aliases", () => {
@@ -61,11 +66,18 @@ describe("pathPermissionKeys", () => {
 
   it("does not gate common pages", () => {
     expect(pathPermissionKeys("/chat")).toBeNull();
-    expect(pathPermissionKeys("/experts")).toBeNull();
-    expect(pathPermissionKeys("/tasks")).toBeNull();
-    expect(pathPermissionKeys("/token-usage")).toBeNull();
-    expect(pathPermissionKeys("/personalization/skills")).toBeNull();
     expect(pathPermissionKeys("/bridge")).toBeNull();
+    expect(pathPermissionKeys("/personalization/acp")).toBeNull();
+  });
+
+  it("gates ungrouped pages except chat", () => {
+    expect(pathPermissionKeys("/experts")).toEqual([...PERM.experts]);
+    expect(pathPermissionKeys("/tasks")).toEqual([...PERM.tasks]);
+    expect(pathPermissionKeys("/token-usage")).toEqual([...PERM.tokenUsage]);
+    const user = { role: "user", permissions: ["experts"] };
+    expect(canAccessPath(user, "/experts")).toBe(true);
+    expect(canAccessPath(user, "/tasks")).toBe(false);
+    expect(canAccessPath(user, "/chat")).toBe(true);
   });
 
   it("gates settings modules", () => {
@@ -73,9 +85,23 @@ describe("pathPermissionKeys", () => {
     expect(pathPermissionKeys("/skill-packages")).toEqual([
       ...PERM.skillPackages,
     ]);
+    expect(pathPermissionKeys("/personalization/skills")).toEqual([
+      ...PERM.skills,
+    ]);
     expect(pathPermissionKeys("/personalization/channels")).toEqual([
       ...PERM.channels,
     ]);
+    expect(pathPermissionKeys("/personalization/tools")).toEqual([
+      ...PERM.tools,
+    ]);
+    expect(pathPermissionKeys("/personalization/plugins")).toEqual([
+      ...PERM.agentPlugins,
+    ]);
+    expect(pathPermissionKeys("/personalization/memory")).toEqual([
+      ...PERM.memory,
+    ]);
+    expect(pathPermissionKeys("/memory")).toEqual([...PERM.memory]);
+    expect(NAV_PERMISSIONS.personalization).toEqual(PERM.personalization);
     expect(pathPermissionKeys("/knowledge-bases")).toEqual([
       ...PERM.knowledgeBasesPage,
     ]);
@@ -125,5 +151,27 @@ describe("unknown dashboard paths", () => {
 
   it("are caught by the not-found route", () => {
     expect(routeConfigs.some((rc) => rc.path === "*")).toBe(true);
+  });
+});
+
+describe("routeNavKey", () => {
+  it("resolves param and splat routes to their sidebar key", () => {
+    expect(routeNavKey("/chat/:agentId/:threadId")).toBe("chat");
+    expect(routeNavKey("/personalization/*")).toBe("personalization");
+    expect(routeNavKey("/")).toBe("");
+  });
+
+  // A role's nav limit blocks routes by sidebar key, so a page without one
+  // would stay reachable by URL.
+  it("gives every lazy page a sidebar key", () => {
+    const lazyType = Symbol.for("react.lazy");
+    const unkeyed = routeConfigs
+      .filter((rc) => {
+        const type = (rc.element as { type?: { $$typeof?: symbol } } | null)
+          ?.type;
+        return type?.$$typeof === lazyType && !routeNavKey(rc.path);
+      })
+      .map((rc) => rc.path);
+    expect(unkeyed).toEqual(["/pwa-debug", "*"]);
   });
 });

@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from octop_harness.backends.utils import BackendOperationNotSupportedError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from octop.api.common.agent_workspace import resolve_agent_workspace_dir
 from octop.api.common.content_disposition import content_disposition
@@ -22,13 +23,18 @@ from octop.api.common.workspace import (
     workspace_api_path,
 )
 from octop.api.deps import current_user, get_server
+from octop.infra.agents.providers.codex_image_tool import generate_to_workspace
+from octop.infra.agents.settings.chatgpt_image import may_use_chatgpt_image
 from octop.infra.backend.tree_listing import dedupe_tree_rows
 from octop.infra.backup.workspace_archive import export_workspace_zip, import_workspace_zip
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.gateway.media.backend_files import (
     backend_workspace_path,
+    host_path_forms,
+    is_admin_only_host_path,
     is_allowed_host_download_abs_path,
     is_host_absolute_path,
+    resolve_preview_file,
     resolve_preview_payload,
 )
 from octop.infra.utils.doc_edit import DocConverter, get_doc_converter
@@ -109,6 +115,35 @@ def _workspace_io_path(path: str, *, from_workspace: bool = False) -> str:
     return workspace_api_path(raw)
 
 
+def _guard_host_path(io_path: str, ws: Any, user: Any) -> str:
+    """Refuse a non-admin any host path only admins may open.
+
+    Agents' files may sit anywhere on the host, so these routes take host paths;
+    Octop's own data (config, env, other agents' workspaces) and OS system roots
+    stay admin-only. See ``is_admin_only_host_path``.
+    """
+    if not user.is_admin and any(
+        is_admin_only_host_path(host, workspace=ws.workspace_dir)
+        for host in host_path_forms(io_path)
+    ):
+        raise OctopError(ErrorCode.FORBIDDEN, f"path not allowed: {io_path!r}")
+    return io_path
+
+
+def _drop_admin_only_rows(rows: list[dict[str, Any]], ws: Any, user: Any) -> list[dict[str, Any]]:
+    """Listing and search results without the host paths a non-admin may not open."""
+    if user.is_admin:
+        return rows
+    return [
+        row
+        for row in rows
+        if not any(
+            is_admin_only_host_path(host, workspace=ws.workspace_dir)
+            for host in host_path_forms(str(row.get("path") or ""))
+        )
+    ]
+
+
 _FROM_WORKSPACE_DESC = (
     "When true, leading '/' paths are workspace-relative (workspace UI). "
     "When false (default), leading '/' is host-absolute."
@@ -131,12 +166,12 @@ async def list_tree(
     ws = await require_running_workspace(
         agent_id, user=user, as_user=as_user, server=server, owner_only=True
     )
-    io_path = _workspace_io_path(path, from_workspace=from_workspace)
+    io_path = _guard_host_path(_workspace_io_path(path, from_workspace=from_workspace), ws, user)
     result = await ws.als(io_path)
     if result is None:
         raise OctopError(ErrorCode.NOT_FOUND, f"cannot list {path!r}")
     entries = getattr(result, "entries", None) or []
-    rows = [file_info_to_dict(f) for f in entries]
+    rows = _drop_admin_only_rows([file_info_to_dict(f) for f in entries], ws, user)
     if not is_host_absolute_path(io_path):
         for row in rows:
             row["path"] = reanchor_entry_path(str(row.get("path") or ""), parent=io_path)
@@ -164,7 +199,8 @@ async def read_file(
 ) -> dict[str, Any]:
     """Read a UTF-8 text file."""
     ws = await require_agent_workspace(agent_id, user=user, as_user=as_user, server=server)
-    content = await ws.aread_text(_workspace_io_path(path, from_workspace=from_workspace))
+    io_path = _guard_host_path(_workspace_io_path(path, from_workspace=from_workspace), ws, user)
+    content = await ws.aread_text(io_path)
     if content is None:
         raise OctopError(ErrorCode.NOT_FOUND, f"cannot read {path!r}")
     return {"path": path, "content": coerce_read_content(content)}
@@ -199,8 +235,9 @@ async def write_file(
             ) from exc
     else:
         data = body.content.encode("utf-8")
+    io_path = _guard_host_path(_workspace_io_path(path, from_workspace=from_workspace), ws, user)
     try:
-        await ws.aupload_bytes(_workspace_io_path(path, from_workspace=from_workspace), data)
+        await ws.aupload_bytes(io_path, data)
     except Exception as exc:
         raise OctopError(ErrorCode.NOT_FOUND, f"cannot write {path!r}: {exc}") from exc
     return {"path": path, "size": len(data)}
@@ -233,6 +270,7 @@ async def mkdir_workspace_dir(
     ws = await require_running_workspace(
         agent_id, user=user, as_user=as_user, server=server, owner_only=True
     )
+    _guard_host_path(rel, ws, user)
     try:
         await ws.amkdir(rel)
     except Exception as exc:
@@ -263,6 +301,7 @@ async def delete_workspace_file(
     ws = await require_running_workspace(
         agent_id, user=user, as_user=as_user, server=server, owner_only=True
     )
+    _guard_host_path(rel, ws, user)
     try:
         await ws.adelete(rel)
     except Exception as exc:
@@ -293,6 +332,8 @@ async def move_workspace_file(
     ws = await require_running_workspace(
         agent_id, user=user, as_user=as_user, server=server, owner_only=True
     )
+    _guard_host_path(src, ws, user)
+    _guard_host_path(dest, ws, user)
     try:
         await ws.amove(src, dest)
     except Exception as exc:
@@ -317,17 +358,23 @@ async def upload_file(
     )
     target = path or f"/{file.filename or 'upload.bin'}"
     data = await file.read()
+    io_path = _guard_host_path(_workspace_io_path(target, from_workspace=from_workspace), ws, user)
     try:
-        await ws.aupload_bytes(
-            _workspace_io_path(target, from_workspace=from_workspace),
-            data,
-        )
+        await ws.aupload_bytes(io_path, data)
     except Exception as exc:
         raise OctopError(ErrorCode.NOT_FOUND, f"cannot upload to {target!r}: {exc}") from exc
     return {"path": target, "size": len(data)}
 
 
-@router.get("/agents/{agent_id}/workspace/download")
+@router.get(
+    "/agents/{agent_id}/workspace/download",
+    summary="Download a workspace file",
+    description="Authenticated file download. Materialized files support HTTP byte ranges without buffering the whole file.",
+    responses={
+        206: {"description": "Requested byte range"},
+        416: {"description": "Invalid byte range"},
+    },
+)
 async def download_file(
     agent_id: str,
     path: str,
@@ -335,7 +382,7 @@ async def download_file(
     as_user: int | None = None,
     user: Any = Depends(current_user),
     server: Any = Depends(get_server),
-) -> StreamingResponse:
+) -> Response:
     """Stream ``path`` back as application/octet-stream.
 
     See ``from_workspace``: workspace UI uses true; chat/tool downloads use false.
@@ -344,13 +391,26 @@ async def download_file(
     sensitive system roots (``/etc``, ``.harness-browser``, ``.octop-browser``, Windows system dirs).
     """
     ws = await require_agent_workspace(agent_id, user=user, as_user=as_user, server=server)
-    io_path = _workspace_io_path(path, from_workspace=from_workspace)
+    io_path = _guard_host_path(_workspace_io_path(path, from_workspace=from_workspace), ws, user)
     if is_host_absolute_path(io_path) and not is_allowed_host_download_abs_path(
         io_path,
         workspace=ws.workspace_dir,
     ):
         raise OctopError(ErrorCode.FORBIDDEN, f"cannot download {path!r}: path not allowed")
 
+    try:
+        local = await asyncio.to_thread(ws.materialize_local, io_path)
+    except PermissionError as exc:
+        raise OctopError(ErrorCode.NOT_FOUND, f"cannot download {path!r}") from exc
+    if local is not None:
+        if not is_allowed_host_download_abs_path(str(local), workspace=ws.workspace_dir):
+            raise OctopError(ErrorCode.FORBIDDEN, "download path not allowed")
+        _guard_host_path(str(local), ws, user)
+        return FileResponse(
+            local,
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": content_disposition(io_path.rsplit("/", 1)[-1])},
+        )
     try:
         file_blob = await ws.adownload_bytes(io_path)
     except PermissionError as exc:
@@ -378,7 +438,7 @@ async def read_doc(
     """Read an editable document (e.g. ``.docx``) as Markdown for online editing."""
     converter = _ensure_editable_doc(path)
     ws = await require_agent_workspace(agent_id, user=user, as_user=as_user, server=server)
-    io_path = _workspace_io_path(path, from_workspace=from_workspace)
+    io_path = _guard_host_path(_workspace_io_path(path, from_workspace=from_workspace), ws, user)
     try:
         blob = await ws.adownload_bytes(io_path)
     except PermissionError as exc:
@@ -409,7 +469,9 @@ async def write_doc(
     _ = from_workspace  # Mutations always use workspace-relative paths.
     rel = _assert_workspace_mutable(path)
     converter = _ensure_editable_doc(path)
-    ws = await require_running_workspace(agent_id, user=user, as_user=as_user, server=server)
+    ws = await require_running_workspace(
+        agent_id, user=user, as_user=as_user, server=server, owner_only=True
+    )
     try:
         data = converter.from_markdown(body.content)
     except Exception as exc:
@@ -417,6 +479,7 @@ async def write_doc(
             ErrorCode.SLASH_BAD_ARGS,
             f"cannot build document for {path!r}: {exc}",
         ) from exc
+    _guard_host_path(rel, ws, user)
     try:
         await ws.aupload_bytes(rel, data)
     except Exception as exc:
@@ -427,6 +490,11 @@ async def write_doc(
 @router.get(
     "/agents/{agent_id}/media/preview",
     summary="Preview image or video",
+    description="Authenticated sandboxed media preview. Materialized files support HTTP byte ranges.",
+    responses={
+        206: {"description": "Requested byte range"},
+        416: {"description": "Invalid byte range"},
+    },
     response_class=StreamingResponse,
 )
 async def preview_media(
@@ -436,11 +504,25 @@ async def preview_media(
     as_user: int | None = None,
     user: Any = Depends(current_user),
     server: Any = Depends(get_server),
-) -> StreamingResponse:
+) -> Response:
     """Stream an image or video inline for dashboard tool-result previews."""
     path_agent = _agent_id_from_media_source(source)
     effective_agent = path_agent or agent_id
     ws = await require_running_workspace(effective_agent, user=user, as_user=as_user, server=server)
+    _guard_host_path(source, ws, user)
+    local = await resolve_preview_file(source=source, workspace=ws, mime_hint=mime_type or "")
+    if local is not None:
+        path, mime = local
+        _guard_host_path(str(path), ws, user)
+        return FileResponse(
+            path,
+            media_type=mime,
+            headers={
+                "Content-Disposition": "inline",
+                "Content-Security-Policy": "sandbox",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
     payload = await resolve_preview_payload(
         source=source,
         workspace=ws,
@@ -465,6 +547,83 @@ async def preview_media(
     )
 
 
+class ChatgptImageBody(BaseModel):
+    prompt: str = Field(description="Full description of the image to create.")
+    aspect_ratio: Literal["square", "landscape", "portrait"] = Field(
+        default="square",
+        description="square (1024x1024), landscape (1536x1024) or portrait (1024x1536).",
+    )
+    quality: Literal["low", "medium", "high"] = Field(
+        default="medium",
+        description="low is fastest and uses the least allowance; high is slowest.",
+    )
+
+
+class ChatgptImageFile(BaseModel):
+    path: str = Field(description="Workspace-relative path of the saved PNG.")
+    mediaType: str  # noqa: N815 - same key as the tool envelope
+    sizeBytes: int  # noqa: N815
+
+
+class ChatgptImageError(BaseModel):
+    code: str = Field(
+        description=(
+            "disabled, admin_only, auth_required, quota_exhausted, quota_unknown, "
+            "invalid_request, unsupported_model, rate_limited or another failure code."
+        )
+    )
+    message: str
+    retryable: bool
+    safe_to_resubmit: bool = Field(description="True when nothing was sent to ChatGPT.")
+
+
+class ChatgptImageResult(BaseModel):
+    status: Literal["completed", "failed"]
+    message: str
+    prompt: str
+    images: list[ChatgptImageFile]
+    error: ChatgptImageError | None
+    execution: dict[str, Any] | None
+
+
+@router.post(
+    "/agents/{agent_id}/media/chatgpt-image",
+    summary="Generate an image into the agent workspace",
+    description=(
+        "Same as the agent's chatgpt_image tool, called from the dashboard: draws one PNG "
+        "with the instance's ChatGPT login and saves it under generated/image/ in this "
+        "agent's workspace. The same switches apply (turned on, admin only, allowance "
+        "check unless credits are allowed). A refused or failed generation is still a 200 "
+        "with status 'failed' and an error code. Owner only."
+    ),
+    response_model=ChatgptImageResult,
+)
+async def generate_chatgpt_image(
+    agent_id: str,
+    body: ChatgptImageBody,
+    as_user: int | None = None,
+    user: Any = Depends(current_user),
+    server: Any = Depends(get_server),
+) -> ChatgptImageResult:
+    ws = await require_running_workspace(
+        agent_id, user=user, as_user=as_user, server=server, owner_only=True
+    )
+    result = await generate_to_workspace(
+        workspace=ws,
+        paths=server.services.paths,
+        provider_repo=server.services.provider_repo,
+        settings_store=server.app_runtime.agent_registry.chatgpt_image,
+        prompt=body.prompt,
+        aspect_ratio=body.aspect_ratio,
+        quality=body.quality,
+        acting_user_may_use=may_use_chatgpt_image(
+            is_admin=bool(getattr(user, "is_admin", False)),
+            permissions=getattr(user, "permissions", None),
+        ),
+    )
+    return ChatgptImageResult.model_validate(result)
+
+
 @router.get("/agents/{agent_id}/workspace/glob")
 async def glob_files(
     agent_id: str,
@@ -478,7 +637,8 @@ async def glob_files(
     ws = await require_running_workspace(
         agent_id, user=user, as_user=as_user, server=server, owner_only=True
     )
-    root = _workspace_io_path(path, from_workspace=from_workspace)
+    root = _guard_host_path(_workspace_io_path(path, from_workspace=from_workspace), ws, user)
+    _guard_host_path(pattern, ws, user)
     if pattern in ("**/*.md", "*.md") and root == ".":
         ls_result = await ws.als(".")
         if ls_result is None:
@@ -497,7 +657,7 @@ async def glob_files(
     if glob_result is None:
         raise OctopError(ErrorCode.NOT_FOUND, "glob failed")
     matches = getattr(glob_result, "matches", None) or []
-    return [file_info_to_dict(item) for item in matches]
+    return _drop_admin_only_rows([file_info_to_dict(item) for item in matches], ws, user)
 
 
 @router.get("/agents/{agent_id}/workspace/grep")
@@ -513,11 +673,12 @@ async def grep_files(
     ws = await require_running_workspace(
         agent_id, user=user, as_user=as_user, server=server, owner_only=True
     )
-    result = await ws.agrep(pattern, _workspace_io_path(path, from_workspace=from_workspace))
+    root = _guard_host_path(_workspace_io_path(path, from_workspace=from_workspace), ws, user)
+    result = await ws.agrep(pattern, root)
     if result is None:
         raise OctopError(ErrorCode.NOT_FOUND, "grep failed")
     matches = getattr(result, "matches", None) or []
-    return [dict(m) for m in matches]
+    return _drop_admin_only_rows([dict(m) for m in matches], ws, user)
 
 
 _MAX_WORKSPACE_ARCHIVE_BYTES = 200 * 1024 * 1024

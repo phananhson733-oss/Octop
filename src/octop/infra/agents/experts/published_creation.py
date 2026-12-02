@@ -10,7 +10,10 @@ from pathlib import Path
 from sqlite3 import IntegrityError as SqliteIntegrityError
 from typing import Any, cast
 
-from psycopg import IntegrityError as PsycopgIntegrityError
+try:
+    from psycopg import IntegrityError as PsycopgIntegrityError
+except ImportError:  # pragma: no cover - optional PostgreSQL driver
+    PsycopgIntegrityError = None  # type: ignore[assignment,misc]
 
 from octop.infra.agents.experts.avatar import (
     bind_workspace_avatar_icon_url,
@@ -37,6 +40,10 @@ from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.history.trajectory.settings import apply_enable_trajectory
 from octop.infra.users.identity import User
 from octop.infra.utils.ulid import new_ulid
+
+_DB_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (SqliteIntegrityError,)
+if PsycopgIntegrityError is not None:
+    _DB_INTEGRITY_ERRORS = (SqliteIntegrityError, PsycopgIntegrityError)
 
 
 @dataclass(frozen=True)
@@ -236,7 +243,7 @@ async def publish_agent_expert(
                 color=color,
             ),
         )
-    except (SqliteIntegrityError, PsycopgIntegrityError) as exc:
+    except _DB_INTEGRITY_ERRORS as exc:
         await asyncio.to_thread(shutil.rmtree, snapshot_dir, ignore_errors=True)
         raise OctopError.localized(
             ErrorCode.PUBLISHED_EXPERT_SLUG_TAKEN,
@@ -337,6 +344,10 @@ async def install_published_expert(
     user: User,
     expert_id: str,
     options: PublishedExpertInstallOptions,
+    prepared: tuple[PublishedExpertRow, Path] | None = None,
+    defer_bootstrap: bool = True,
+    assignment_limit: int | None = None,
+    reservation: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Create a private agent and seed it from the immutable published snapshot.
 
@@ -344,8 +355,13 @@ async def install_published_expert(
     snapshot does not copy them from the publisher's source agent. The installer
     may pass their own lists on this request.
     """
-    row = require_published_expert(services, expert_id)
-    snapshot_dir = _snapshot_dir(services, row.id)
+    row, snapshot_dir = (
+        prepared
+        if prepared is not None
+        else (require_published_expert(services, expert_id), _snapshot_dir(services, expert_id))
+    )
+    if row.id != expert_id:
+        raise ValueError("prepared template does not match requested expert")
     if not snapshot_dir.is_dir():
         raise OctopError(ErrorCode.NOT_FOUND, f"published expert {expert_id!r} snapshot not found")
 
@@ -404,7 +420,9 @@ async def install_published_expert(
             published_expert_id=row.id,
             welcome_message=options.welcome_message,
         ),
-        defer_bootstrap=True,
+        defer_bootstrap=defer_bootstrap,
+        **({"assignment_limit": assignment_limit} if assignment_limit is not None else {}),
+        **({"reservation": reservation} if reservation is not None else {}),
         workspace_initializer=seed_snapshot,
     )
     return {

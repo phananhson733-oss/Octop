@@ -9,6 +9,7 @@ import pytest
 
 from octop.infra.agents.middleware.token_quota import TokenQuotaMiddleware
 from octop.infra.errors import ErrorCode, OctopError
+from octop.infra.users.resource_policy import month_start_ts
 
 
 def test_token_quota_middleware_rejects_exhausted_user(
@@ -23,14 +24,14 @@ def test_token_quota_middleware_rejects_exhausted_user(
         lambda: {"configurable": {"user": "7"}},
     )
 
-    middleware = TokenQuotaMiddleware(policy_repo=policies, usage_repo=usage)
+    middleware = TokenQuotaMiddleware(policy_repo=policies, usage_repo=usage, timezone="UTC")
     with pytest.raises(OctopError) as exc:
         middleware.before_agent({}, None)
 
     assert exc.value.code is ErrorCode.TOKEN_QUOTA_EXCEEDED
     assert exc.value.details == {"used": 10, "quota": 10}
     policies.get.assert_called_once_with(7, "token_quota")
-    usage.total_tokens_for_user.assert_called_once_with(7)
+    usage.total_tokens_for_user.assert_called_once_with(7, since=month_start_ts("UTC"))
 
 
 def test_token_quota_middleware_allows_unlimited_user(
@@ -68,3 +69,27 @@ async def test_token_quota_middleware_async_hook_rejects(
         await middleware.abefore_agent({}, None)
 
     assert exc.value.code is ErrorCode.TOKEN_QUOTA_EXCEEDED
+
+
+def test_token_quota_middleware_rejects_user_over_monthly_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policies = Mock()
+    policies.get.side_effect = lambda _uid, name: (
+        SimpleNamespace(enabled=True, value="1") if name == "monthly_budget_usd" else None
+    )
+    usage = Mock()
+    usage.token_totals_by_model_for_user.return_value = [("luna", 10_000_000, 0)]
+    monkeypatch.setattr(
+        "octop.infra.agents.middleware.token_quota.get_config",
+        lambda: {"configurable": {"user": 4}},
+    )
+
+    middleware = TokenQuotaMiddleware(
+        policy_repo=policies, usage_repo=usage, prices=lambda: {"luna": (0.12, 0.6)}
+    )
+    with pytest.raises(OctopError) as exc:
+        middleware.before_agent({}, None)
+
+    assert exc.value.code is ErrorCode.MONTHLY_BUDGET_EXCEEDED
+    usage.total_tokens_for_user.assert_not_called()

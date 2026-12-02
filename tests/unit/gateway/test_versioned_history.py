@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import (
@@ -136,6 +137,28 @@ async def test_state_merge_keeps_checkpoint_ts_from_snapshot(archive):
     }
     assert messages["u1"].additional_kwargs[CHECKPOINT_TS_KEY] == 1_700_000_000_111
     assert messages["a1"].additional_kwargs[CHECKPOINT_TS_KEY] == 1_700_000_000_222
+
+
+@pytest.mark.asyncio
+async def test_recorder_drops_tokens_from_another_speaker(archive):
+    turn = archive.begin("a", "t")
+    recorder = RecordingTracker(archive, turn, [HumanMessage(content="question", id="u1")])
+    recorder.observe({"type": "token", "message_id": "a1", "content": "host says", "agent_id": "a"})
+    recorder.observe({"type": "token", "content": "LEAK", "agent_id": "member"})
+    recorder.observe({"type": "reasoning", "content": "member thought", "agent_id": "member"})
+    await recorder.finish(completed=True)
+    messages = {
+        msg.id: msg
+        for msg in messages_from_dict(
+            (await archive.page("t", limit=10, cursor=None, legacy_reader=no_anchor))["messages"]
+        )
+    }
+    assert messages["a1"].content == "host says"
+    assert all("LEAK" not in str(msg.content) for msg in messages.values())
+    assert all(
+        "member thought" not in str((msg.additional_kwargs or {}).get("reasoning_content") or "")
+        for msg in messages.values()
+    )
 
 
 @pytest.mark.asyncio
@@ -456,8 +479,38 @@ async def test_revised_state_message_keeps_latest_tool_metadata(archive):
 
 
 @pytest.mark.asyncio
+async def test_state_update_does_not_replace_stream_error(archive):
+    turn = archive.begin("a", "t")
+    tracker = RecordingTracker(archive, turn, [HumanMessage(content="question", id="u")])
+    tracker.observe({"type": "token", "message_id": "m", "content": "partial"})
+    tracker.observe({"type": "error", "message": "Error code: 402 insufficient balance"})
+    tracker.observe(
+        {
+            "type": "state_update",
+            "data": {
+                "messages": [
+                    HumanMessage(content="question", id="u"),
+                    AIMessage(content="partial from checkpoint", id="ckpt-1"),
+                    AIMessage(content="later thought", id="ckpt-2"),
+                ]
+            },
+        }
+    )
+    await tracker.finish(completed=False)
+    recovered = messages_from_dict(
+        (await archive.page("t", limit=20, cursor=None, legacy_reader=no_anchor))["messages"]
+    )
+    error = next(
+        message for message in recovered if message.additional_kwargs.get("octop_stream_error")
+    )
+    assert "insufficient" in str(error.content).lower()
+    assert any("partial" in str(message.content) for message in recovered)
+    assert any(message.content == "later thought" for message in recovered)
+
+
+@pytest.mark.asyncio
 async def test_dashboard_processor_writes_only_new_archive(archive):
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import MagicMock
 
     from octop_gateway.models import ChannelSubject, InboundMessage, TextContent
 
@@ -470,6 +523,7 @@ async def test_dashboard_processor_writes_only_new_archive(archive):
         yield {"type": "token", "message_id": "answer", "content": "answer"}
 
     manager = MagicMock()
+    manager.assert_user_can_invoke = AsyncMock()
     manager.stream = stream
     manager.merge_turn_mcp_servers.return_value = None
     manager.prepare_chat_mcp = AsyncMock(return_value=[])
@@ -553,7 +607,7 @@ async def test_cursor_issued_before_first_switch_survives_new_turns(archive):
 @pytest.mark.asyncio
 async def test_checkpoint_cursor_pins_old_snapshot_without_copying(archive):
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import MagicMock
 
     from octop.infra.history.reader import read_page
 
@@ -621,7 +675,7 @@ def _committed_messages(archive):
 
 
 def _dashboard_with_chunks(archive, chunks):
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import MagicMock
 
     from octop_gateway.models import ChannelSubject, InboundMessage, TextContent
 
@@ -634,6 +688,7 @@ def _dashboard_with_chunks(archive, chunks):
             yield chunk
 
     manager = MagicMock()
+    manager.assert_user_can_invoke = AsyncMock()
     manager.stream = stream
     manager.merge_turn_mcp_servers.return_value = None
     manager.prepare_chat_mcp = AsyncMock(return_value=[])
@@ -730,7 +785,7 @@ async def test_write_failure_does_not_deliver_or_retry_uncommitted_content(archi
 
 @pytest.mark.asyncio
 async def test_dashboard_error_keeps_partial_tokens_and_error(archive):
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import MagicMock
 
     from octop_gateway.models import ChannelSubject, InboundMessage, TextContent
 
@@ -743,6 +798,7 @@ async def test_dashboard_error_keeps_partial_tokens_and_error(archive):
         raise RuntimeError("Error code: 402 insufficient balance")
 
     manager = MagicMock()
+    manager.assert_user_can_invoke = AsyncMock()
     manager.stream = stream
     manager.merge_turn_mcp_servers.return_value = None
     manager.prepare_chat_mcp = AsyncMock(return_value=[])

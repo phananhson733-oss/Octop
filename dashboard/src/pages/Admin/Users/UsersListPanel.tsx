@@ -73,6 +73,9 @@ import {
   type UserRole,
 } from "../../../api/modules/userRoles";
 import { authApi } from "../../../api/modules/auth";
+import { preferencesApi } from "../../../api/modules/preferences";
+import type { SidebarNavLayout } from "../../../layouts/sidebarNavLayout";
+import { buildPermissionPickerGroups } from "./permissionPickerLayout";
 import { useCardTableView } from "../../../hooks/useCardTableView";
 import { useSetCurrentUser } from "../../../hooks/useCurrentUser";
 import { useIsMobile } from "../../../hooks/useIsMobile";
@@ -120,6 +123,7 @@ interface UserRow {
   workspace_root_dir?: string | null;
   token_quota?: number | null;
   max_agents?: number | null;
+  monthly_budget_usd?: number | null;
 }
 
 export interface PermissionCatalogItem {
@@ -142,6 +146,8 @@ export interface PolicyFormValues {
   token_quota?: number | null;
   limit_max_agents?: boolean;
   max_agents?: number | null;
+  limit_monthly_budget?: boolean;
+  monthly_budget_usd?: number | null;
 }
 
 interface CreateValues extends PolicyFormValues {
@@ -180,6 +186,8 @@ function policyFieldsFromRole(
     token_quota: role.token_quota ?? undefined,
     limit_max_agents: role.max_agents != null,
     max_agents: role.max_agents ?? undefined,
+    limit_monthly_budget: role.monthly_budget_usd != null,
+    monthly_budget_usd: role.monthly_budget_usd ?? undefined,
   };
 }
 
@@ -458,6 +466,7 @@ export function policyPayload(
   workspace_root_dir: string | null;
   token_quota: number | null;
   max_agents: number | null;
+  monthly_budget_usd: number | null;
 } {
   return {
     workspace_root_dir:
@@ -466,6 +475,9 @@ export function policyPayload(
         : null,
     token_quota: values.limit_token_quota ? values.token_quota ?? null : null,
     max_agents: values.limit_max_agents ? values.max_agents ?? null : null,
+    monthly_budget_usd: values.limit_monthly_budget
+      ? values.monthly_budget_usd ?? null
+      : null,
   };
 }
 
@@ -486,6 +498,12 @@ export function rolePoliciesFromForm(
   }
   if (flat.max_agents != null) {
     policies.push({ name: "max_agents", value: String(flat.max_agents) });
+  }
+  if (flat.monthly_budget_usd != null) {
+    policies.push({
+      name: "monthly_budget_usd",
+      value: String(flat.monthly_budget_usd),
+    });
   }
   return policies;
 }
@@ -696,6 +714,42 @@ export function ResourcePolicyFields({
         }
       </Form.Item>
       <Form.Item
+        label={t("adminUsers.policyMonthlyBudget")}
+        extra={t("adminUsers.policyMonthlyBudgetHint")}
+      >
+        <Form.Item name="limit_monthly_budget" valuePropName="checked" noStyle>
+          <Switch />
+        </Form.Item>
+      </Form.Item>
+      <Form.Item
+        noStyle
+        shouldUpdate={(prev, cur) =>
+          prev.limit_monthly_budget !== cur.limit_monthly_budget
+        }
+      >
+        {({ getFieldValue }) =>
+          getFieldValue("limit_monthly_budget") ? (
+            <Form.Item
+              name="monthly_budget_usd"
+              rules={[
+                {
+                  required: true,
+                  message: t("adminUsers.policyMonthlyBudgetRequired"),
+                },
+              ]}
+            >
+              <InputNumber
+                min={0}
+                step={1}
+                prefix="$"
+                style={{ width: "100%" }}
+                placeholder={t("adminUsers.policyMonthlyBudgetPlaceholder")}
+              />
+            </Form.Item>
+          ) : null
+        }
+      </Form.Item>
+      <Form.Item
         label={t("adminUsers.policyMaxAgents")}
         extra={t("adminUsers.policyMaxAgentsHint")}
       >
@@ -745,51 +799,31 @@ export function PermissionCheckboxPicker({
   const { t } = useTranslation();
   const selected = value ?? [];
   const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const [navLayout, setNavLayout] = useState<SidebarNavLayout | null>(null);
+  const [navReady, setNavReady] = useState(false);
 
-  const groups = useMemo(() => {
-    const order = [
-      {
-        category: "settings",
-        label: t("adminUsers.permGroupSettings"),
-      },
-      {
-        category: "control",
-        label: t("adminUsers.permGroupControl"),
-      },
-      {
-        category: "admin",
-        label: t("adminUsers.permGroupAdmin"),
-      },
-    ] as const;
-    return order
-      .map((g) => {
-        const items = catalog.filter((p) => p.category === g.category);
-        const pages: {
-          page: string;
-          label: string;
-          items: PermissionCatalogItem[];
-        }[] = [];
-        const standalone: PermissionCatalogItem[] = [];
-        for (const item of items) {
-          if (!item.page) {
-            standalone.push(item);
-            continue;
-          }
-          const existing = pages.find((p) => p.page === item.page);
-          if (existing) {
-            existing.items.push(item);
-          } else {
-            pages.push({
-              page: item.page,
-              label: item.page_label || item.page,
-              items: [item],
-            });
-          }
-        }
-        return { ...g, items, standalone, pages };
+  useEffect(() => {
+    let cancelled = false;
+    void preferencesApi
+      .get()
+      .then((prefs) => {
+        if (!cancelled) setNavLayout(prefs.sidebar_nav ?? null);
       })
-      .filter((g) => g.items.length > 0);
-  }, [catalog, t]);
+      .catch(() => {
+        // Keep the default groups when preferences cannot be loaded.
+      })
+      .finally(() => {
+        if (!cancelled) setNavReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const groups = useMemo(
+    () => buildPermissionPickerGroups(catalog, navLayout, t),
+    [catalog, navLayout, t],
+  );
 
   const toggle = (key: string, checked: boolean) => {
     if (disabled) return;
@@ -820,6 +854,8 @@ export function PermissionCheckboxPicker({
     );
   }
 
+  if (!navReady) return null;
+
   return (
     <div
       className={`${styles.permPicker} ${
@@ -827,17 +863,43 @@ export function PermissionCheckboxPicker({
       }`}
     >
       {groups.map((group) => {
-        const keys = group.items.map((i) => i.key);
+        const keys = group.blocks.flatMap((block) =>
+          block.kind === "page"
+            ? block.items.map((item) => item.key)
+            : block.items.flatMap((chip) =>
+                chip.kind === "permission" ? [chip.item.key] : [],
+              ),
+        );
         const checkedCount = keys.filter((k) => selectedSet.has(k)).length;
         const allChecked = checkedCount === keys.length && keys.length > 0;
         const indeterminate = checkedCount > 0 && !allChecked;
-        const renderChips = (items: PermissionCatalogItem[]) => (
+        const renderChips = (
+          items: (
+            | { kind: "permission"; item: PermissionCatalogItem }
+            | { kind: "always"; key: string; label: string }
+          )[],
+        ) => (
           <div className={styles.permGrid} role="group">
-            {items.map((item) => {
+            {items.map((chip) => {
+              if (chip.kind === "always") {
+                return (
+                  <div
+                    key={chip.key}
+                    className={`${styles.permChip} ${styles.permChipAlways}`}
+                    title={t("adminUsers.permAlwaysOn")}
+                  >
+                    <span className={styles.permChipLabel}>{chip.label}</span>
+                    <span className={styles.permChipAlwaysTag}>
+                      {t("adminUsers.permAlwaysOn")}
+                    </span>
+                  </div>
+                );
+              }
+              const item = chip.item;
               const checked = selectedSet.has(item.key);
               return (
                 <button
-                  key={`${item.key}:${item.label}`}
+                  key={item.key}
                   type="button"
                   disabled={disabled}
                   aria-pressed={checked}
@@ -856,58 +918,68 @@ export function PermissionCheckboxPicker({
           </div>
         );
         return (
-          <section key={group.category} className={styles.permGroup}>
+          <section key={group.id} className={styles.permGroup}>
             <div className={styles.permGroupHeader}>
-              <Checkbox
-                checked={allChecked}
-                indeterminate={indeterminate}
-                disabled={disabled}
-                onChange={(e) => setGroup(keys, e.target.checked)}
-              >
+              {keys.length > 0 ? (
+                <Checkbox
+                  checked={allChecked}
+                  indeterminate={indeterminate}
+                  disabled={disabled}
+                  onChange={(e) => setGroup(keys, e.target.checked)}
+                >
+                  <span className={styles.permGroupTitle}>{group.label}</span>
+                </Checkbox>
+              ) : (
                 <span className={styles.permGroupTitle}>{group.label}</span>
-              </Checkbox>
-              <span className={styles.permGroupCount}>
-                {checkedCount}/{keys.length}
-              </span>
+              )}
+              {keys.length > 0 ? (
+                <span className={styles.permGroupCount}>
+                  {checkedCount}/{keys.length}
+                </span>
+              ) : null}
             </div>
-            {group.pages.length === 0 ? (
-              renderChips(group.items)
-            ) : (
-              <>
-                {group.standalone.length > 0
-                  ? renderChips(group.standalone)
-                  : null}
-                {group.pages.map((page) => {
-                  const pageKeys = page.items.map((i) => i.key);
-                  const pageChecked = pageKeys.filter((k) =>
-                    selectedSet.has(k),
-                  ).length;
-                  const pageAll =
-                    pageChecked === pageKeys.length && pageKeys.length > 0;
-                  const pageIndeterminate = pageChecked > 0 && !pageAll;
-                  return (
-                    <div key={page.page} className={styles.permPage}>
-                      <div className={styles.permPageHeader}>
-                        <Checkbox
-                          checked={pageAll}
-                          indeterminate={pageIndeterminate}
-                          disabled={disabled}
-                          onChange={(e) => setGroup(pageKeys, e.target.checked)}
-                        >
-                          <span className={styles.permPageTitle}>
-                            {page.label}
-                          </span>
-                        </Checkbox>
-                        <span className={styles.permGroupCount}>
-                          {pageChecked}/{pageKeys.length}
-                        </span>
-                      </div>
-                      {renderChips(page.items)}
-                    </div>
-                  );
-                })}
-              </>
-            )}
+            {group.blocks.map((block) => {
+              if (block.kind === "chips") {
+                const chipKey = block.items
+                  .map((chip) =>
+                    chip.kind === "always" ? chip.key : chip.item.key,
+                  )
+                  .join(",");
+                return <div key={chipKey}>{renderChips(block.items)}</div>;
+              }
+              const pageKeys = block.items.map((item) => item.key);
+              const pageChecked = pageKeys.filter((k) =>
+                selectedSet.has(k),
+              ).length;
+              const pageAll =
+                pageChecked === pageKeys.length && pageKeys.length > 0;
+              const pageIndeterminate = pageChecked > 0 && !pageAll;
+              return (
+                <div key={block.id} className={styles.permPage}>
+                  <div className={styles.permPageHeader}>
+                    <Checkbox
+                      checked={pageAll}
+                      indeterminate={pageIndeterminate}
+                      disabled={disabled}
+                      onChange={(e) => setGroup(pageKeys, e.target.checked)}
+                    >
+                      <span className={styles.permPageTitle}>
+                        {block.title}
+                      </span>
+                    </Checkbox>
+                    <span className={styles.permGroupCount}>
+                      {pageChecked}/{pageKeys.length}
+                    </span>
+                  </div>
+                  {renderChips(
+                    block.items.map((item) => ({
+                      kind: "permission" as const,
+                      item,
+                    })),
+                  )}
+                </div>
+              );
+            })}
           </section>
         );
       })}
@@ -1270,7 +1342,9 @@ export default function UsersListPanel() {
 
   const baselinePermissions = useMemo(
     () =>
-      permCatalog.filter((p) => p.category === "settings").map((p) => p.key),
+      permCatalog
+        .filter((p) => p.category === "settings" || p.category === "nav")
+        .map((p) => p.key),
     [permCatalog],
   );
 
@@ -1696,6 +1770,8 @@ export default function UsersListPanel() {
       token_quota: undefined,
       limit_max_agents: false,
       max_agents: undefined,
+      limit_monthly_budget: false,
+      monthly_budget_usd: undefined,
       ...(userRole ? policyFieldsFromRole(userRole, workspaceRootAllowed) : {}),
     });
     setPendingUserAvatar(null);
@@ -1726,6 +1802,8 @@ export default function UsersListPanel() {
       token_quota: row.token_quota ?? undefined,
       limit_max_agents: row.max_agents != null,
       max_agents: row.max_agents ?? undefined,
+      limit_monthly_budget: row.monthly_budget_usd != null,
+      monthly_budget_usd: row.monthly_budget_usd ?? undefined,
     });
   };
 
@@ -2299,6 +2377,7 @@ export default function UsersListPanel() {
             limit_workspace_root: false,
             limit_token_quota: false,
             limit_max_agents: false,
+            limit_monthly_budget: false,
           }}
           className={styles.createUserForm}
         >

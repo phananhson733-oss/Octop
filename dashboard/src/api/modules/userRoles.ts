@@ -18,6 +18,18 @@ export interface UserRole {
   workspace_root_dir: string | null;
   token_quota: number | null;
   max_agents: number | null;
+  /** USD each account may spend per calendar month. Null means no limit. */
+  monthly_budget_usd?: number | null;
+  /** Sidebar nav keys the role is limited to. Null means no limit. */
+  visible_nav: string[] | null;
+  /** Shared knowledge bases put on a new account's first expert. */
+  default_knowledge_bases?: string[];
+  /** Experts-page tabs hidden from the role's accounts. */
+  hidden_expert_tabs?: string[];
+  /** Published experts every account in the role gets a copy of; the first opens chat. */
+  default_published_experts?: string[];
+  /** On an update that added templates: accounts that just got one. */
+  default_expert_installed?: number;
   created_at: number;
   updated_at: number;
   avatar_url?: string | null;
@@ -26,6 +38,7 @@ export interface UserRole {
 
 export interface UserRoleWriteBody {
   user_role_name: string;
+  user_role_id?: string;
   description?: string | null;
   permissions?: string[];
   policies?: RolePolicy[];
@@ -127,6 +140,7 @@ export function userRoleDrift(
     workspace_root_dir?: string | null;
     token_quota?: number | null;
     max_agents?: number | null;
+    monthly_budget_usd?: number | null;
   },
   roles: UserRole[],
 ): UserRoleDrift | null {
@@ -155,5 +169,7 @@ export function userRoleDrift(
   if ((row.token_quota ?? null) !== (role.token_quota ?? null))
     return "changed";
   if ((row.max_agents ?? null) !== (role.max_agents ?? null)) return "changed";
+  if ((row.monthly_budget_usd ?? null) !== (role.monthly_budget_usd ?? null))
+    return "changed";
   return null;
 }

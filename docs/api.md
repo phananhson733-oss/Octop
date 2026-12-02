@@ -75,7 +75,6 @@ does not set these headers itself.
 | `POST`   | `/setup/verify-password` | public | Exchange the wizard password for a session token |
 | `GET`    | `/setup/validate-token` | public | Check a wizard session token |
 | `POST`   | `/setup/initial-admin` | public | body `{username, password, display_name?, email?}` → `201` |
-| `POST`   | `/setup/resume-wizard` | public | Issue a fresh wizard token mid-setup |
 | `POST`   | `/setup/test-provider` | public | Ping a provider draft (kind/base_url/api_key/model) |
 | `POST`   | `/setup/finish` | public | Finalise setup and unlock the rest of the API |
 | `GET`    | `/auth/captcha` | public | `{provider, site_key?}` for the login widget; 503 while setup is required |
@@ -100,7 +99,8 @@ does not set these headers itself.
 | `GET`    | `/auth/ldap/config` | admin | Directory settings; `bind_password` is never returned (`has_bind_password` instead) |
 | `PUT`    | `/auth/ldap/config` | admin | Upsert directory settings; `bind_password` is write-only (omit to keep the stored one) |
 | `POST`   | `/auth/ldap/config/test` | admin | Service bind + probe of `user_base_dn` → `{ok, detail}` |
-| `POST`   | `/auth/logout` | user | `204` |
+| `POST`   | `/auth/logout` | user | Revoke the presented login session and its renewed tokens; `204` |
+| `POST` | `/auth/session/revoke` | signed Bearer (expired/revoked allowed only here) | Idempotently revoke its session family; committed receipt `204` with `X-Octop-Session-Revoked: 1`. No query-string token, no user access granted. |
 | `GET`    | `/auth/me` | user | `{id, username, role, display_name, locale, ...}` |
 | `PATCH`  | `/auth/me` | user | body `{display_name?, locale?, ...}` |
 | `POST`   | `/auth/change-password` | user | body `{old_password, new_password}` → `204`. Accounts without a local password (directory/SSO-provisioned) get `PASSWORD_NOT_SET` |
@@ -152,16 +152,56 @@ destination synchronized after the request completes.
 
 | Path | Auth | Notes |
 |------|------|-------|
-| `WS /agents/{id}/chat/ws?token=<jwt>` | owner | Primary dashboard turn endpoint. Send `{"type":"user_turn", ...}` frames (optional `hitl_policy` is a thread-scoped tool-approval bypass); server replies with harness stream chunks ending in `{"type":"done"}` or `{"type":"error","message":"..."}`. `{"type":"ping"}` → `{"type":"pong"}`. `{"type":"subscribe","thread_id"}` → `{"type":"turn_status","thread_id","active"}` (attach to an in-flight turn without cancelling on disconnect). `{"type":"cancel","thread_id"}` stops the active turn (explicit stop; disconnect alone does **not** cancel). |
+| `WS /agents/{id}/chat/ws?token=<jwt>` | owner | Primary dashboard turn endpoint. Send `{"type":"user_turn", ...}` frames (optional `hitl_policy` is a thread-scoped tool-approval bypass); server replies with harness stream chunks ending in `{"type":"done"}` or `{"type":"error","message":"..."}`. `{"type":"ping"}` → `{"type":"pong"}`. `{"type":"subscribe","thread_id"}` → `{"type":"turn_status","thread_id","active"}` plus a `steer.queue_snapshot` baseline (attach to an in-flight turn without cancelling on disconnect). `{"type":"cancel","thread_id"}` stops the active turn and discards its queued steers (explicit stop; disconnect alone does **not** cancel). See [Mid-turn steering](#mid-turn-steering) for steer frames. |
 | `GET /agents/{id}/chat/welcome` | agent access | `{welcome_message, quick_prompts, task_examples}`; `task_examples` is `null` when the workspace field is absent |
+| `POST /agents/{id}/chat/page-runs` | owner | For workbench pages (no WebSocket). body `{prompt, session, title, fresh?}` → `202` `{run_id, thread_id, status, ...}`. The turn runs like a scheduled agent task in a dashboard thread of its own (session `page:<session>`; the caller's current chat thread is untouched) and shows up in the chat sidebar under `title` at once; its messages are written to the thread as they come. Same `session` name reuses that thread; a start while one is running returns the running run with `reused: true` (the new prompt is not sent). Agent must be running. |
+| `GET /agents/{id}/chat/page-runs/{run_id}` | owner | → `{status: running \| done \| needs_input \| failed, reply, error, thread_id, ...}`; `needs_input` = the agent asked the user something, answer in the thread. In memory only: 404 after a restart (the thread shows how far the turn got). |
 | `POST /agents/{id}/chat/polish` | owner | body `{text, default_model?}` → `{text}` (one-shot prompt refinement) |
-| `POST /agents/{id}/chat/hitl/resume` | owner | body `{thread_id, decisions: [...], hitl_policy?}` → SSE chunk stream; finishes with `{"type":"done"}`. Optional `hitl_policy` (`ask` / `allow_all` / `allow_tools`) is a thread-scoped bypass and does not change global tool-approval settings. |
+| `POST /agents/{id}/chat/hitl/resume` | owner | body `{thread_id, decisions: [...], hitl_policy?}` → SSE chunk stream; finishes with `{"type":"done"}`. When the resume stops on another approval, the done frame is `{"type":"done","hitl_paused":true}` and parked steers stay queued. Optional `hitl_policy` (`ask` / `allow_all` / `allow_tools`) is a thread-scoped bypass and does not change global tool-approval settings. |
+
+Model calls retain LangChain's default retry eligibility and the configured
+retry budget/backoff. Exhausted calls raise and remain failed
+checkpoint tasks, without a synthetic assistant reply. WebUI, IM and team tasks
+display the failure separately. Team rooms publish an `error` frame followed by
+`done`; stored error bubbles carry `additional_kwargs.octop_stream_error` for
+history display. These diagnostics and automatic team failure notifications do
+not become long-term memory.
 
 ### Legacy SSE
 
 The previous `POST /agents/{id}/chat/stream` is gone. The dashboard
 streams turns over the WebSocket above; HITL resume stays on SSE
 because each request is a one-shot continuation.
+
+### Mid-turn steering
+
+While a turn is active, a `user_turn` frame may carry `delivery`
+(`auto` \| `steer` \| `follow_up`), `client_pending_id` (client UUID for
+correlation) and `expected_turn_id` (the `turn.started` id, for optimistic
+concurrency). The server is authoritative: busy `auto`/`steer` steers the
+active turn (queued server-side, bounded by depth and byte caps); idle `auto`
+starts a normal new turn; `follow_up` while busy is rejected; new steers are
+rejected while a HITL card is pending. Replies arrive on the thread:
+
+| Frame | Meaning |
+|-------|---------|
+| `turn.started` / `turn.resumed` / `turn.ended` | logical turn lifecycle; `turn.ended` carries `hitl_paused: true` when steers stay parked across an approval pause |
+| `steer.ack` | direct reply on the sending socket (`queued` / `rejected` / `removed`, with `reason`) |
+| `steer.queued` | steer accepted into the active turn queue (`pending_id`, `queue_length`, `preview`) |
+| `steer.drained` | queued steers injected as a user message; the same turn continues (`turn.resumed` follows) |
+| `steer.discarded` | queue dropped (`turn_cancelled` / `turn_failed` / `continuation_exhausted` / `park_expired`) |
+| `steer.removed` / `steer.rejected` | `steer_remove` confirmation / structured rejection |
+| `steer.queue_snapshot` | server-authoritative queue baseline (on subscribe) |
+
+Drain happens only at safe boundaries: when tools have run, the first model
+output after the completed tool batch preempts the stream (that chunk and
+anything after it, except `done` / `error`, are not forwarded) and the queued
+steers continue the same logical turn; after a pure-text answer steers drain
+at the natural turn end. Image and file blocks on the `user_turn` are queued
+with the text and replayed on drain. Steers parked across an HITL pause drain
+after the approval resumes, and only when that resume does not stop on a new
+approval card. A park older than 30 minutes is discarded (`park_expired`).
+`{"type":"steer_remove",...}` withdraws one queued item before it drains. The client puts the draft back only after `steer.ack` with `status: "removed"` and without `already_drained`; an already-drained item stays in the continuation.
 
 ## Threads & history
 
@@ -231,9 +271,13 @@ plugin returns a large `octop_ui` payload, the backend offloads the envelope's
 `"agent"` (run the prompt through the LLM and push the reply).
 Default: `"agent"`. `trigger` accepts cron expressions
 (`"0 9 * * *"`) plus the `interval:N` / `date:ISO8601` aliases
-documented in `infra/cron/trigger.py`. `prompt` must be non-empty and
-≤ 2000 characters. `name` is an optional display label; when omitted,
-the server derives one from `prompt`.
+documented in `infra/cron/trigger.py`. A `date:` job runs once and
+then disables itself, whether the run succeeds or fails; the row stays
+in the list. If the process is down for more than 24 hours past that
+time and the job never ran, `last_status` is `missed` and the job is
+disabled. `prompt` must be non-empty and ≤ 2000 characters. `name` is
+an optional display label; when omitted, the server derives one from
+`prompt`.
 
 ## Providers
 
@@ -268,6 +312,8 @@ reloads running agents so the image and video tools receive the new configuratio
 | `GET` | `/admin/media-generation` | providers | Return Volcengine Ark image/video settings; never returns the API key |
 | `PUT` | `/admin/media-generation` | providers | Save enabled tools and Seedream/Seedance model IDs; an included API key is verified before saving |
 | `POST` | `/admin/media-generation/test` | providers | Test credentials or a selected image/video model; model tests submit real, potentially billable requests |
+| `GET` | `/admin/media-generation/chatgpt-image` | providers | Return the `chatgpt_image` switches (`enabled`, `admin_only`, `allow_credits`), whether a ChatGPT login is stored, and the live Codex allowance; generates nothing |
+| `PUT` | `/admin/media-generation/chatgpt-image` | providers | Save those switches and reload running agents so the tool is mounted or removed |
 
 ## Voice
 
@@ -321,7 +367,11 @@ Bundled experts live in `src/octop/infra/agents/experts/library/`
 | `GET`    | `/agents/{aid}/workspace/glob` | owner | glob backend paths |
 | `GET`    | `/agents/{aid}/workspace/grep` | owner | grep backend files |
 | `GET`    | `/agents/{aid}/workspace/...` | owner | see `api/routers/workspace.py` |
+| `POST`   | `/agents/{aid}/media/chatgpt-image` | owner | body `{prompt, aspect_ratio?, quality?}`: draw one PNG with the instance's ChatGPT login into `generated/image/` — same switches and allowance check as the `chatgpt_image` tool; a refusal or failure is still `200` with `status: "failed"` and an error code |
 | `GET`    | `/agents/{aid}/skills` | owner | list installed skills |
+| `GET`    | `/agents/{aid}/skills/{slug}/export` | owner | download one workspace skill as a ZIP (`{slug}/SKILL.md` plus siblings) |
+| `POST`   | `/agents/{aid}/skills/export` | owner | body `{slugs: string[]}`; one ZIP, each slug a top-level folder |
+| `GET`    | `/skill-packages/{id}/export` | user (`skill_packages`) | download every skill in the package as one ZIP. `allow_download=false` returns 403 for users other than the creator and admins |
 | `PUT`    | `/agents/{aid}/skills/{slug}` | owner | enable / disable a skill |
 | `GET`    | `/agents/{aid}/skills/hub/search` | user | Skill Hub search |
 | `GET`    | `/agents/{aid}/skills/hub/rankings` | user | Skill Hub rankings |
@@ -334,9 +384,84 @@ Bundled experts live in `src/octop/infra/agents/experts/library/`
 | `GET`    | `/agents/{aid}/heartbeat-config` | owner | read heartbeat YAML |
 | `PUT`    | `/agents/{aid}/heartbeat-config` | owner | write heartbeat YAML |
 | `GET`    | `/agents/{aid}/memory/daily` | owner | list daily memory files |
+| `GET`/`PUT` | `/agents/{aid}/memory/strong` | owner | read/edit user-maintained MEMORY.md, including for stopped agents; new sessions snapshot full content once, existing sessions keep their snapshot |
+| `GET`/`PUT` | `/agents/{aid}/memory/user` | owner | read/edit user-maintained USER.md with the same session snapshot policy; distinct from the derived profile |
+| `GET` | `/agents/{aid}/memory/manual-review` | owner | read persisted reconciliation status against current documents; no model call or memory mutation |
+| `POST` | `/agents/{aid}/memory/manual-review` | owner | reconcile saved USER.md + MEMORY.md against up to 100 unchecked atoms; duplicates remain stored, proven conflicts retire the old atom and create a replacement review candidate with evidence |
 | `GET`    | `/agents/{aid}/memory/daily/{filename}` | owner | read one daily memory |
 | `DELETE` | `/agents/{aid}/memory/daily/{filename}` | owner | delete one daily memory |
 | `GET`/`POST` | `/memory/...` | user | memory API (dashboard memory tab) |
+
+### Manual document reconciliation
+
+The manual editors save files first, then request reconciliation. The response reports
+`complete`, `partial` (continue checking), `uncertain`, `unavailable`, `failed`, `stale`,
+`disabled`, `too_large`, or `not_checked`, plus conflict/duplicate counts and candidate IDs.
+Semantic checks use the configured memory auxiliary model and require literal document
+evidence; unavailable or uncertain checks never silently retire facts. Combined document
+input above 100,000 characters is explicitly refused. Current documents are checked again
+when accepting a document-derived candidate; stale candidates require review of the new
+version. The file save remains successful if the subsequent semantic check fails.
+
+### Current-expert memory storage maintenance
+
+SQLite restore requires a harness runtime with `MemoryMiddleware.pause_background`
+([octop-harness #69](https://github.com/TencentCloud/octop-harness/pull/69)). Older runtimes
+reject restore before stopping the expert or changing its database. Independent retry
+controls also require this runtime; the extraction config API reports supported options.
+
+| Method | Path | Auth | Notes |
+|--------|------|------|-------|
+| `GET` | `/agents/{aid}/memory/storage/check` | owner/admin | Read-only inspection; backend, scope, per-expert statistics and cleanup preview |
+| `GET` | `/agents/{aid}/memory/storage/maintenance` | owner/admin | Current progress and this expert's last result, retained until host restart |
+| `POST` | `/agents/{aid}/memory/storage/maintenance` | owner/admin | Body `{confirmed: true}` → `202`; run one host-owned maintenance job |
+| `GET` | `/agents/{aid}/memory/storage/backups` | owner/admin | List this expert’s maintenance and pre-restore SQLite backups from disk |
+| `DELETE` | `/agents/{aid}/memory/storage/backups` | owner/admin | Body `{confirmed: true, backup_id: "server-generated filename"}` → `204`; permanently delete only the selected backup; rejected while maintenance/restore is active |
+| `POST` | `/agents/{aid}/memory/storage/restore` | owner/admin | Body `{confirmed: true, backup_id: "server-generated filename"}` → `202`; back up current state, restore and reload only this expert |
+
+The job waits for the selected expert to become idle and reserves only that
+expert's turn admission. Ownership and storage isolation are checked again after
+waiting. Other experts' conversations can continue. Shared SQLite files and
+colliding PostgreSQL namespaces reject maintenance.
+
+SQLite creates a full file backup before checkpoint deduplication and compaction.
+SQLite restore accepts only regular sibling backup files matching the host’s naming scheme; arbitrary paths and symlinks are rejected. It validates SQLite integrity, namespace ownership and checkpoint references, drains this expert’s background workers, closes its runtime, and creates and fsyncs a full current-state backup before overwriting. SQLite’s backup API manages the database and WAL; files are not blindly replaced. A failed post-restore validation rolls back from the safety snapshot. The expert is recreated before waiting conversations are released. Backups remain discoverable after restart. The control-plane conversation lists/message archives, attachments and configuration are not restored.
+Its inspection uses a separate read-only connection and a consistent snapshot.
+`memory_counts` reports only the selected namespace's logical categories, excluding
+full-text index duplicates. `checkpoint_counts` reports checkpoints, writes, shared
+content blocks and distinct session IDs in a dedicated expert file. Shared files
+omit checkpoint counts because those tables have no expert namespace, and disable
+file maintenance, including when residual foreign namespaces are detected.
+Each count has `rows`, `status` (`ok`, `missing`, `timed_out`) and `elapsed_ms`;
+unavailable counts are null, never zero. Count queries share a five-second budget.
+`elapsed_ms` and `file_check_ms` measure server-side inspection only, excluding
+network transfer; they are not a performance benchmark. Completed SQLite jobs
+include `inspection_before` and `inspection_after` snapshots in `report`, alongside
+file/WAL totals, deduplication statistics and backup size. Counts may remain stable
+because maintenance preserves history; concurrent background writes may affect them.
+
+PostgreSQL limits every read/delete to the live expert's verified namespace and
+backs up exact target rows to a private JSONL file under
+`OCTOP_HOME/backups/memory-maintenance/` before committing a single transaction:
+
+- Rejected candidates decided more than 30 days ago, with no atom referencing them.
+- Operational journal entries older than 14 days (`extract_run`, `gc_*`,
+  `page_regen`, `page_regen_failed`; only the fixed action allowlist is eligible).
+- At most 500 rows per category per pass; locked rows are skipped and another pass
+  can process remaining eligible records.
+
+Active memories, raw evidence, decision journals (including consolidation), and
+all checkpoints remain intact. PostgreSQL results report deleted rows and backup
+size, **not physical disk reclamation**. No shared-table `VACUUM` or host-wide
+orphan sweep runs from this page. Row-byte statistics are estimates that exclude
+indexes, shared overhead and checkpoints. The JSONL header identifies the format,
+namespace and row count; subsequent records contain table names and original rows
+excluding generated search columns. PostgreSQL JSONL restore is not supported by this endpoint.
+
+To verify the PostgreSQL isolation/backup/rollback gate against a dedicated test
+database, set `OCTOP_MEMORY_MAINTENANCE_TEST_DSN` and run
+`uv run pytest tests/integration/test_postgres_memory_storage.py -q`. Never point
+this gate at production: it creates test namespaces and a temporary failure trigger.
 
 ## ACP (Agent Client Protocol)
 
@@ -406,11 +531,143 @@ registration (DCR), stores encrypted tokens in the custom MCP spec, and injects 
 Bearer` when loading tools. Loopback and LAN MCP URLs may use HTTP and do not use remote OAuth
 discovery.
 
+## SEO workbench
+
+Admins, and accounts holding the `seo` permission (「工作台/SEO」). Such an account works in the
+first admin's SEO data — projects, DataForSEO credentials and Google accounts — and may run paid
+calls, which are recorded under that admin. Creating or rebinding a project, storing provider
+credentials and connecting or disconnecting Google accounts stay with admins. The SEO Agent
+tools go to the expert bound to a project and to experts that such an account installed from
+the same published template; those read and write the same project data.
+
+Paid DataForSEO calls (`research`, `serps`, `lookups`, rank and AI visibility `checks`) require
+`confirm_paid: true` and an `idempotency_key`; the same key with the same
+input returns the earlier result instead of paying again. Deleting the bound
+expert keeps the project and its evidence with `agent_id: null` until it is
+rebound.
+
+| Method | Path | Auth | Notes |
+|--------|------|------|-------|
+| `GET`/`POST` | `/seo/projects` | seo / admin | list / create (bound to an owned, unshared expert); each project carries `chat_agent_id`, the caller's own expert for it (the bound one for its admin, the caller's copy of it otherwise, else `null`), which the workbench hands results to in chat |
+| `PATCH`  | `/seo/projects/{id}` | admin | body `{agent_id}` — rebind to another expert |
+| `GET`/`PUT` | `/seo/provider` | seo / admin | `{configured}`; `PUT {login, password}` stores encrypted credentials |
+| `POST`   | `/seo/projects/{id}/research` | seo | paid keyword research → full run |
+| `GET`    | `/seo/projects/{id}/runs` | seo | run summaries (per-seed `row_count`, no rows) |
+| `GET`    | `/seo/projects/{id}/runs/{run_id}` | seo | one run with keyword rows |
+| `POST`   | `/seo/projects/{id}/serps` | seo | body `{keyword, device, depth: 20\|100}` — paid Google SERP; a repeat within 12 h is served from the saved copy at no charge |
+| `GET`    | `/seo/projects/{id}/serps?keyword=` | seo | snapshot summaries, newest first |
+| `GET`    | `/seo/projects/{id}/serps/{serp_id}` | seo | one snapshot with result rows |
+| `POST`   | `/seo/projects/{id}/lookups` | seo | body `{kind: domain, domain}` (organic footprint + top 100 ranked keywords by traffic), `{kind: pages, domain}` (top 100 pages by organic traffic), `{kind: backlinks, domain}` (backlinks summary, a year of monthly history, the 100 strongest links, referring domains and most-linked pages; five DataForSEO Backlinks calls, items carry a `section`) or `{kind: competitors, keywords: [1-200]}` (top 50 domains ranking for them) — paid DataForSEO; a repeat within 12 h is served from the saved copy at no charge |
+| `GET`    | `/seo/projects/{id}/lookups?kind=` | seo | lookup summaries, newest first |
+| `GET`    | `/seo/projects/{id}/lookups/{lookup_id}` | seo | one lookup with its rows |
+| `POST`   | `/seo/projects/{id}/proposals/confirm` | seo | body `{purchase, signature}` as an `seo_propose_*` Agent tool returned them — the chat's confirm card buys exactly that through the purchase's own service call → `{kind, record_id, status}`; a changed or unsigned purchase → 403, a rank or AI check whose keywords, prompts or settings changed since the proposal → 409 |
+| `GET`/`POST` | `/seo/projects/{id}/rank-trackers` | seo | trackers / create one `{domain?, devices: both\|desktop\|mobile, depth: 10-100 in tens, keywords}` (free; the project's own domain when omitted; 20 per project, 200 keywords each) |
+| `GET`    | `/seo/projects/{id}/rank-trackers/{tracker_id}?compare=7d` | seo | positions per keyword and device against the newest check older than `compare` (`1d`/`7d`/`30d`/`90d`, else the first check), the newest run and `estimate_usd` |
+| `PATCH`/`DELETE` | `/seo/projects/{id}/rank-trackers/{tracker_id}` | seo | change `{devices, depth}` / delete with its history (409 while a check runs) |
+| `POST`   | `/seo/projects/{id}/rank-trackers/{tracker_id}/keywords` | seo | body `{keywords}` → `{added}` |
+| `DELETE` | `/seo/projects/{id}/rank-trackers/{tracker_id}/keywords/{keyword_id}` | seo | stop tracking; its history stays |
+| `GET`    | `/seo/projects/{id}/rank-trackers/{tracker_id}/keywords/{keyword_id}/history` | seo | newest 200 saved positions, oldest first |
+| `POST`   | `/seo/projects/{id}/rank-trackers/{tracker_id}/checks` | seo | body `{max_cost_usd}` (≥ the tracker's `estimate_usd`) — paid: one live Google SERP per keyword and device, stopping at the domain's page, in the background → 202 run; one check at a time per tracker |
+| `GET`    | `/seo/projects/{id}/ai-visibility?run_id=&branded=neutral&gap=false` | seo | a check's answers (the newest by default): per prompt and engine whether each brand (the project and its saved competitors) is mentioned or cited, brand summaries, cited domains, the prompts, the newest 20 runs and `estimate_usd`; `branded` `neutral` leaves out prompts naming the project, `branded`/`all`; `gap` keeps answers naming a competitor but not the project |
+| `PUT`    | `/seo/projects/{id}/ai-visibility/engines` | seo | body `{engines: [chatgpt, gemini, google_ai_overview]}` (default ChatGPT and Gemini) |
+| `POST`   | `/seo/projects/{id}/ai-visibility/prompts` | seo | body `{prompts: [1-100], topic?}` → `{added}` (free; 100 per project) |
+| `DELETE` | `/seo/projects/{id}/ai-visibility/prompts/{prompt_id}` | seo | stop asking a prompt; its answers stay with their checks |
+| `GET`    | `/seo/projects/{id}/ai-visibility/runs/{run_id}/answers/{prompt_id}/{engine}` | seo | one saved answer: its text (model output, shown as plain text) and cited pages marked own / competitor |
+| `POST`   | `/seo/projects/{id}/ai-visibility/checks` | seo | body `{max_cost_usd}` (≥ `estimate_usd`, $0.004 per prompt and engine) — paid: one live answer per prompt and engine (ChatGPT / Gemini LLM scrapers, AI Overviews from a live Google SERP), in the background → 202 run; one check at a time per project |
+| `POST`   | `/seo/projects/{id}/ai-lookups/prompt` | seo | body `{prompt (≤500), models: [chat_gpt, claude, gemini, perplexity] (1-4), web_search (default true), country? (ISO-2, only with web_search)}` — paid DataForSEO LLM Responses: every model answers at once on the newest name DataForSEO lists (≤ ~150 s); a failed model keeps the others' answers but fails the lookup; Gemini with a country, or a model with no listed name, is refused unsent at no charge and fails nothing; the same request within 12 h is served from a completed lookup at no charge |
+| `POST`   | `/seo/projects/{id}/ai-lookups/brand` | seo | body `{target (domain or brand name, ≤250), competitors: [≤5]}` — paid DataForSEO LLM Mentions on ChatGPT (US English only) and Google AI Overviews: mentions, AI search volume, cited pages, the questions that mention it, the last 12 months' volume; with competitors also share of mentions (about $0.81, $1.02 with competitors); any failed call fails the lookup and keeps the partial result; the same target and competitors within 12 h are served from a completed lookup at no charge |
+| `GET`    | `/seo/projects/{id}/ai-lookups?kind=` | seo | AI search lookup summaries (kind `prompt` or `brand`), newest first |
+| `GET`    | `/seo/projects/{id}/ai-lookups/{lookup_id}` | seo | one lookup: a prompt has one answer per model (text as plain model output, cited pages, the searches it ran); a brand has its overview plus cited-page and question rows |
+| `GET`/`PATCH` | `/seo/projects/{id}/context` | seo | project background; `PATCH {updates: [...]}` applies all ops or none |
+| `GET`/`POST` | `/seo/projects/{id}/keywords` | seo | saved keywords (paged) / save rows from a run |
+| `GET`    | `/seo/projects/{id}/report-context?run_id=` | seo | evidence and `context_hash` for an agent report |
+| `GET`/`POST` | `/seo/projects/{id}/reports` | seo | report metadata / save an immutable HTML report |
+| `GET`    | `/seo/projects/{id}/reports/{report_id}` | seo | report with HTML |
+| `POST`   | `/seo/projects/{id}/audits` | seo | body `{idempotency_key, start_url?, max_pages: 10–200 (default 50)}` — queue a free technical site audit; one active audit per project (`409`) |
+| `GET`    | `/seo/projects/{id}/audits` | seo | audits, newest first, with progress |
+| `GET`    | `/seo/projects/{id}/audits/{audit_id}` | seo | one audit with `issue_counts` by severity |
+| `GET`    | `/seo/projects/{id}/audits/{audit_id}/issues?severity=&issue_type=` | seo | per-type summary with explanation and fix (request language) and every affected URL |
+| `GET`    | `/seo/projects/{id}/audits/{audit_id}/pages?fetch_class=&status_code=&url_contains=` | seo | crawled pages |
+| `POST`   | `/seo/projects/{id}/audits/{audit_id}/cancel` | seo | queued: cancelled at once; running: stops after the current page, results so far kept |
+| `DELETE` | `/seo/projects/{id}/audits/{audit_id}` | seo | delete the audit and its results (`204`) |
+| `GET`    | `/seo/google` | seo | `{configured, redirect_uri, accounts}` — the callback URI to register and the admin's connected Google accounts |
+| `POST`   | `/seo/google/connect` | admin | body `{return_path?}` → `{authorize_url}`; one consent covers read-only Search Console and Analytics |
+| `GET`    | `/seo/google/callback` | public | Google's redirect; the single-use state (10 min) names the admin. `303` back to `return_path` with `seo_google=connected` or `seo_google_error=<reason>` |
+| `DELETE` | `/seo/google/accounts/{grant_id}` | admin | disconnect; projects bound through it lose their property (`204`) |
+| `GET`/`PUT`/`DELETE` | `/seo/projects/{id}/gsc` | seo | the bound Search Console property; `PUT {grant_id, site_url}` needs a verified property on that grant |
+| `GET`    | `/seo/projects/{id}/gsc/sites` | seo | properties per connected account, with `requires_reconnect` / `api_disabled` |
+| `POST`   | `/seo/projects/{id}/gsc/report` | seo | body `{date_range, device?, country?, page_filter?, query_filter?}` — totals vs the previous period, daily series, striking-distance queries (best page 5–20), countries |
+| `POST`   | `/seo/projects/{id}/gsc/table` | seo | report filters plus `{dimension: query\|page, page, page_size ≤ 100}`; `has_next_page` from one extra row |
+| `POST`   | `/seo/projects/{id}/gsc/inspect` | seo | body `{urls: 1–10, language_code?}` — Google's stored index status; one URL's error is reported next to it |
+| `GET`/`PUT`/`DELETE` | `/seo/projects/{id}/ga4` | seo | the bound GA4 property; `PUT {grant_id, property_id: "properties/<n>"}` needs a property that grant can read |
+| `GET`    | `/seo/projects/{id}/ga4/properties` | seo | properties per connected account, with `requires_reconnect` / `api_disabled` |
+| `POST`   | `/seo/projects/{id}/ga4/overview` | seo | body `{start_date?, end_date?, trend: daily\|weekly}` — organic-search totals vs the previous equal-length period and a trend; days follow the property's time zone, default the last 28 complete days |
+| `POST`   | `/seo/projects/{id}/ga4/report` | seo | body `{kind, start_date?, end_date?, channel, limit ≤ 1000, offset, …breakdowns}` — one page of a report kind (`landing_pages`, `page_performance`, `key_events`, `traffic_acquisition`, `ecommerce_performance`, `site_search`, `audience_breakdown`); `page_info.next_offset` continues it |
+
+Site audits crawl on the server as `Octop-SEO-Audit/1.0`: robots.txt and its sitemaps are
+followed, one page at a time (1 s apart, backing off on `429`), without running JavaScript, and
+only to public addresses (every DNS answer is checked; redirects are not followed blindly). The
+crawl is stored as it runs, so an audit interrupted by a restart or deploy resumes where it
+stopped.
+
+Search Console and GA4 need `OCTOP_SEO_GOOGLE_CLIENT_ID` and `OCTOP_SEO_GOOGLE_CLIENT_SECRET` (a Google
+OAuth web client with `GET /seo/google`'s `redirect_uri` registered). Tokens are stored
+encrypted per admin and refreshed on use; data is read live from Google on every call and
+nothing else is stored. `409 SEO_GOOGLE_NOT_CONFIGURED`, `SEO_GOOGLE_NOT_CONNECTED` or
+`SEO_GOOGLE_RECONNECT` say what to set up; `502 SEO_GOOGLE_API` carries Google's status.
+
 ## Internal MCP (octop-harness agents)
 
 | Method | Path | Auth | Notes |
 |--------|------|------|-------|
 | `POST`/`GET`/… | `/internal/mcp/*` | public (mTLS / network-isolated) | MCP gateway used by octop-harness agents (not the dashboard) |
+
+## Octop Agent MCP Gateway
+
+External agents call installed Octop experts through the authenticated
+Streamable HTTP endpoint:
+
+`POST/GET/DELETE /mcp/agents`
+
+Use the same JWT bearer token as the REST API. Use HTTPS when the endpoint is
+available outside the local host. The default token lifetime is 24 hours.
+
+The server exposes three tools:
+
+| Tool | Purpose |
+|------|---------|
+| `list_octop_experts` | List experts visible to the authenticated user |
+| `call_octop_expert` | Start a new isolated expert conversation, or continue one with `thread_id` |
+| `resume_octop_expert` | Resume a call that stopped for tool approval or user input |
+
+`call_octop_expert` returns `thread_id`. Store this value in the external
+agent's working state. Pass it only when the next task must use the same Octop
+conversation. Omit it for a new task. MCP threads cannot attach to dashboard,
+CLI, or IM threads.
+
+When a tool needs approval, the call returns `status: "approval_required"` and
+an `approval` object. Read `approval.request.action_requests` and
+`approval.request.review_configs`. Send one allowed decision for each action to
+`resume_octop_expert`. A resumed call can return another approval request.
+
+Example client configuration:
+
+```json
+{
+  "mcpServers": {
+    "octop-agents": {
+      "type": "streamable_http",
+      "url": "http://127.0.0.1:8090/api/mcp/agents",
+      "headers": {
+        "Authorization": "Bearer <octop-access-token>"
+      }
+    }
+  }
+}
+```
+
+The exact transport key differs by MCP client. Some clients use `http`
+instead of `streamable_http`.
 
 ## Observability & security
 
@@ -445,8 +702,15 @@ endpoint (public, mounted directly in `api/app.py`).
 | `WS`/`POST`/`GET`/… | `/browser/...` | user | octop-browser sessions, live stream, record/replay |
 | `POST` | `/browser/shutdown` | user | stop the current user's Octop-managed Chrome |
 | `POST` | `/agents/{aid}/upload` | user | multipart upload → `{workspace}/inbound/` |
+| `POST` | `/agents/{aid}/upload/chunked` | user | start a chunked upload `{filename, size, content_type?}` → `{upload_id, chunk_size, chunk_count, received, expires_at}`; `size` capped at `max_upload_mb` |
+| `PUT` | `/agents/{aid}/upload/chunked/{upload_id}/chunks/{index}` | user | raw body, exactly `chunk_size` bytes (last chunk: the rest); any order, re-send to retry |
+| `GET` | `/agents/{aid}/upload/chunked/{upload_id}` | user | session status; `received` lists stored chunk indexes for resume |
+| `POST` | `/agents/{aid}/upload/chunked/{upload_id}/complete` | user | move the file into `{workspace}/inbound/`; same response as `/upload`; `409 UPLOAD_INCOMPLETE` while chunks are missing |
+| `DELETE` | `/agents/{aid}/upload/chunked/{upload_id}` | user | cancel; idle sessions are also deleted after 24 h |
 | `POST` | `/agents/{aid}/files/access-urls` | user | refresh inbound media URLs (signed) |
 | `GET`  | `/agents/{aid}/files/{path}` | owner | read an inbound file |
+| `POST` | `/downloads/link` | user | multipart `file` → `{url, filename, expires_in}`: short-lived link for in-app browsers (WeChat, …) that cannot save `blob:` downloads; capped at `max_upload_mb` |
+| `GET`  | `/downloads/link/{token}` | public (token) | serve that file as an attachment until it expires (10 min); the token is the only credential |
 
 ## Updates, ollama, i18n, plugins, slash, preferences
 
@@ -527,3 +791,29 @@ dashboard mirrors every code under `apiErrors.*` in
 | `STORAGE_BACKEND_UNREACHABLE` | 502 | Remote backend connect / list failed |
 | `CONNECTOR_OAUTH_FAILED` | 400 | OAuth flow could not complete |
 | `INTERNAL_ERROR` | 500 | Unhandled exception (logged with traceback) |
+
+
+### Login session revocation
+
+New login tokens include a random session ID; sliding renewal retains it. Logout
+persists a hashed session revocation in the existing settings store before
+returning 204. Other independent logins remain active. Workers using the same
+database check the record on authentication; no raw token is stored. Revocation
+records are retained without expiry because a sliding session can outlive an
+individual token. Backups and rollback must preserve these records; deleting
+one can reactivate a still-valid token. Retention/compaction needs an absolute
+session lifetime design before it can safely remove records.
+
+Older tokens without a session ID receive a deterministic family ID on renewal
+by this version. This cannot retroactively link different tokens renewed by an
+older version. Fully enforcing the boundary requires all serving workers to use
+the new checks. This feature alone does not end already-open streams and is not
+global logout.
+
+
+The revoke-only endpoint validates the server signature and required subject/time
+claims even when expiration has passed. It is excluded from normal active-session
+middleware solely to allow retry after a committed revocation or expired original
+token. Normal authentication still rejects expired and revoked tokens. Retrying a
+lost receipt does not touch another login session. A database/audit write failure
+must not return a successful receipt. Do not infer success from a plain 401.

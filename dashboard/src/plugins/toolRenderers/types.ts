@@ -39,7 +39,8 @@ export interface ToolRenderProps {
   output?: string;
   isStreaming: boolean;
   hideMediaPreview?: boolean;
-  onAcpPermissionSelect?: (message: string) => void;
+  /** Sends a message as the user's; false when the chat queued it behind a running turn or an open question. */
+  onAcpPermissionSelect?: (message: string) => boolean | void;
   agentId?: string | null;
 }
 
@@ -51,6 +52,30 @@ export interface ToolRendererRegistration {
   /** Tool names this renderer handles when ``octop_ui`` is absent. */
   tools?: string[];
   component: ComponentType<ToolRenderProps>;
+}
+
+/** Plain text, or one label per language (``zh`` / ``en``). */
+export type WorkbenchPageTitle = string | Record<string, string>;
+
+export interface WorkbenchPageProps {
+  pluginId: string;
+  pageId: string;
+  host: OctopPluginUIHost;
+  /** False while another Workbench tab or another route is showing. */
+  isVisible: boolean;
+}
+
+/** A full-width page a plugin adds to the Workbench as its own tab. */
+export interface WorkbenchPageRegistration {
+  /** Plugin-local page id; with the plugin id it forms the URL segment. */
+  id: string;
+  pluginId: string;
+  title: WorkbenchPageTitle;
+  /** Shown under the page title while this tab is active. */
+  description?: WorkbenchPageTitle;
+  component: ComponentType<WorkbenchPageProps>;
+  /** Module permission key an account needs to see the tab, its URL and the sidebar entry it adds (admins always do). UI only. */
+  permission?: string;
 }
 
 export interface OpenSidePanelOptions {
@@ -68,10 +93,32 @@ export interface OctopPluginUIHost {
   patchResult(callId: string, nextData: unknown): void;
   /** Authenticated Octop API request (path starts with ``/`` under ``/api``). */
   request<T = unknown>(path: string, init?: RequestInit): Promise<T>;
+  /**
+   * Authenticated binary download (images, files), e.g.
+   * ``/agents/{id}/media/preview?source=…``. ``request`` reads non-JSON bodies as text.
+   */
+  requestBlob(path: string, init?: RequestInit): Promise<Blob>;
+  /**
+   * Authenticated multipart upload (POST by default), e.g.
+   * ``/agents/{id}/workspace/upload?path=…&from_workspace=true``. ``request``
+   * always sends ``Content-Type: application/json``, which breaks ``FormData``.
+   */
+  upload<T = unknown>(
+    path: string,
+    body: FormData,
+    init?: RequestInit,
+  ): Promise<T>;
   /** Open this tool call's UI in the chat side dock (one tab per callId). */
   openSidePanel(opts: OpenSidePanelOptions): void;
   /** Close the side dock tab for this tool call, if open. */
   closeSidePanel(callId: string): void;
+  /**
+   * Add a tab to the Workbench that renders ``component`` full width. It has
+   * no tool call behind it: the page gets its data through ``request``.
+   */
+  registerWorkbenchPage(
+    reg: Omit<WorkbenchPageRegistration, "pluginId"> & { pluginId?: string },
+  ): void;
 }
 
 /** Shape expected from ``ui/dist/index.js``. */

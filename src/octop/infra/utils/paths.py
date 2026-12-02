@@ -114,11 +114,18 @@ class PathLayout:
     def ensure_backups_dir(self) -> Path:
         out = self.backups_dir
         out.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            out.chmod(0o700)
         return out
 
     def backup_file(self, filename: str) -> Path:
         """Resolve a backup archive path under :attr:`backups_dir` (basename only)."""
         return self.backups_dir / Path(filename).name
+
+    @property
+    def chunked_uploads_dir(self) -> Path:
+        """Unfinished chunked chat uploads: ``~/.octop/uploads/chunked/``."""
+        return self.root / "uploads" / "chunked"
 
     @property
     def user_avatars_dir(self) -> Path:

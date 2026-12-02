@@ -16,15 +16,17 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import http.client
 import json
 import logging
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from octop.infra.utils.paths import PathLayout
 
@@ -46,6 +48,9 @@ CODEX_ATTRIBUTION_VERSION = (
     os.environ.get("OCTOP_CODEX_ATTRIBUTION_VERSION", "").strip() or _OPENCLAW_UPSTREAM_VERSION
 )
 CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
+CODEX_MODELS_URL = f"{CODEX_BASE_URL}/models"
+# Codex CLI version reported to the model catalog; the backend filters models by it.
+CODEX_CLIENT_VERSION = "0.162.0"
 
 
 class CodexOAuthCredentials(TypedDict):
@@ -175,17 +180,36 @@ def refresh_codex_token(paths: PathLayout, cred: CodexOAuthCredentials) -> Codex
     return new_cred
 
 
+# A refresh can rotate the refresh token, so two concurrent refreshes in this
+# process could leave the stored login unusable. Callers run in worker threads.
+_REFRESH_LOCK = threading.Lock()
+
+
+# After a failed refresh, wait this long before trying again; chat calls this per request
+REFRESH_RETRY_AFTER_S = 60
+_refresh_failed_at: float | None = None
+
+
 def get_valid_access_token(paths: PathLayout) -> str | None:
-    cred = load_codex_token(paths)
-    if cred is None:
-        return None
-    if not is_token_valid(cred):
-        try:
-            cred = refresh_codex_token(paths, cred)
-        except CodexOAuthRefreshError as exc:
-            logger.warning("Codex OAuth refresh failed: %s", exc)
+    global _refresh_failed_at
+    with _REFRESH_LOCK:
+        cred = load_codex_token(paths)
+        if cred is None:
             return None
-    return cred["access"]
+        if not is_token_valid(cred):
+            # The old token works until it really expires; refreshing starts a few minutes early
+            unexpired = cred["access"] if time.time() * 1000 < cred["expires"] else None
+            failed_at = _refresh_failed_at
+            if failed_at is not None and time.monotonic() - failed_at < REFRESH_RETRY_AFTER_S:
+                return unexpired
+            try:
+                cred = refresh_codex_token(paths, cred)
+            except (CodexOAuthRefreshError, OSError, KeyError, ValueError) as exc:
+                logger.warning("Codex OAuth refresh failed: %s", exc)
+                _refresh_failed_at = time.monotonic()
+                return unexpired
+            _refresh_failed_at = None
+        return cred["access"]
 
 
 def build_codex_headers(account_id: str) -> dict[str, str]:
@@ -197,6 +221,77 @@ def build_codex_headers(account_id: str) -> dict[str, str]:
     if account_id:
         headers["chatgpt-account-id"] = account_id
     return headers
+
+
+def fetch_codex_models(access_token: str, account_id: str) -> list[dict[str, Any]] | None:
+    """Models the ChatGPT account may pick, as provider model entries ordered by priority.
+
+    Keeps only catalog entries with ``visibility == "list"``. Returns ``None`` when the
+    catalog cannot be read, so callers can fall back to a static list.
+    """
+    query = urllib.parse.urlencode({"client_version": CODEX_CLIENT_VERSION})
+    req = urllib.request.Request(
+        f"{CODEX_MODELS_URL}?{query}",
+        headers={"Authorization": f"Bearer {access_token}", **build_codex_headers(account_id)},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TOKEN_REQUEST_TIMEOUT_S) as resp:
+            body = json.loads(resp.read())
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        logger.warning("Codex model catalog fetch failed: %s", exc)
+        return None
+    catalog = body.get("models") if isinstance(body, dict) else None
+    if not isinstance(catalog, list):
+        logger.warning("Codex model catalog response has no models list")
+        return None
+    listed = [
+        m
+        for m in catalog
+        if isinstance(m, dict) and m.get("visibility") == "list" and m.get("slug")
+    ]
+    listed.sort(key=lambda m: m["priority"] if isinstance(m.get("priority"), int) else 0)
+    models: list[dict[str, Any]] = []
+    for m in listed:
+        slug = str(m["slug"])
+        inputs = [x for x in m.get("input_modalities") or [] if isinstance(x, str)]
+        model: dict[str, Any] = {
+            "id": slug,
+            "name": str(m.get("display_name") or slug),
+            "enabled": True,
+            "input": inputs or ["text"],
+        }
+        reasoning = _catalog_reasoning(m)
+        if reasoning is not None:
+            model["reasoning_config"] = reasoning
+        models.append(model)
+    return models or None
+
+
+def _catalog_reasoning(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """The model's efforts and its default, as the Codex CLI reads them from the catalog.
+
+    The backend runs medium when a request names no effort, which is not every model's
+    default (gpt-6.1-sol's is low), so the default is kept and sent.
+    """
+    levels = entry.get("supported_reasoning_levels")
+    if not isinstance(levels, list):
+        return None
+    efforts = [
+        str(level["effort"])
+        for level in levels
+        if isinstance(level, dict) and isinstance(level.get("effort"), str)
+    ]
+    if not efforts:
+        return None
+    default = entry.get("default_reasoning_level")
+    return {
+        "supported": True,
+        "adapter": "openai_reasoning_effort",
+        "toggle": False,
+        "default_mode": "enabled",
+        "efforts": efforts,
+        "default_effort": default if default in efforts else None,
+    }
 
 
 class DeviceCodeInfo(TypedDict):

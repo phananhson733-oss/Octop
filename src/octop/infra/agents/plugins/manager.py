@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -40,6 +41,21 @@ _GITHUB_BLOB_RE = re.compile(
     r"(?P<ref>[^/]+)/(?P<path>.+)$",
     re.IGNORECASE,
 )
+
+
+_CHANNEL_FINGERPRINTS: dict[str, str] = {}
+
+
+def _channel_fingerprint(directory: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file() or any(
+            part in {"__pycache__", ".git"} for part in path.relative_to(directory).parts
+        ):
+            continue
+        digest.update(str(path.relative_to(directory)).encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
 
 
 def normalize_plugin_download_url(url: str) -> str:
@@ -394,6 +410,7 @@ class PluginManager:
 
     def load_installed(self, *, install_deps: bool = True) -> list[LoadedPlugin]:
         enabled = self.global_enabled_map()
+        previous = {plugin.manifest.id: plugin for plugin in PluginRegistry().all_loaded()}
         PluginRegistry().clear()
         loaded: list[LoadedPlugin] = []
         for plugin_dir in discover_plugin_dirs(self._plugins_dir):
@@ -405,7 +422,21 @@ class PluginManager:
             if enabled.get(manifest.id, True) is False:
                 continue
             try:
-                loaded.append(_load_plugin_dir(plugin_dir, install_deps=install_deps))
+                fingerprint = (
+                    _channel_fingerprint(plugin_dir) if str(manifest.kind) == "channel" else ""
+                )
+                old = previous.get(manifest.id)
+                if (
+                    str(manifest.kind) == "channel"
+                    and old is not None
+                    and _CHANNEL_FINGERPRINTS.get(manifest.id) == fingerprint
+                ):
+                    PluginRegistry().register(old)
+                    loaded.append(old)
+                else:
+                    loaded.append(_load_plugin_dir(plugin_dir, install_deps=install_deps))
+                if str(manifest.kind) == "channel":
+                    _CHANNEL_FINGERPRINTS[manifest.id] = fingerprint
             except Exception as exc:
                 logger.error(
                     "failed to load plugin from %s: %s",
@@ -452,6 +483,12 @@ class PluginManager:
                     exc_info=True,
                 )
         return newly
+
+    @staticmethod
+    def _channel_registration_error(plugin_id: str) -> str | None:
+        from octop.infra.gateway.plugin_channels import registration_errors
+
+        return registration_errors().get(plugin_id)
 
     def list_installed(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -501,6 +538,7 @@ class PluginManager:
                     "requires": parse_plugin_requires(plugin_dir),
                     "path": str(plugin_dir),
                     "loaded": loaded is not None,
+                    "registration_error": self._channel_registration_error(manifest.id),
                     "enabled": enabled_map.get(manifest.id, True),
                     "ui": ui_meta,
                     "tools": tools_meta,
@@ -563,12 +601,13 @@ class PluginManager:
             return dest
         return None
 
-    def resolve_ui_file(self, plugin_id: str, rel_path: str) -> Path:
+    def resolve_ui_file(self, plugin_id: str, rel_path: str, *, ui_only: bool = False) -> Path:
         """Resolve a UI asset under the plugin tree with path-traversal checks.
 
         ``rel_path`` is typically relative to ``<plugin>/ui/`` (e.g. ``dist/index.js``)
         as served by ``GET /api/plugins/{id}/ui/{path}``. Full paths from the
-        plugin root (``ui/dist/index.js``) are also accepted.
+        plugin root (``ui/dist/index.js``) are also accepted. ``ui_only`` serves
+        nothing outside ``<plugin>/ui/`` (no plugin source or manifest).
         """
         plugin_dir = self.plugin_dir(plugin_id)
         if plugin_dir is None:
@@ -576,10 +615,10 @@ class PluginManager:
                 ErrorCode.NOT_FOUND,
                 f"plugin {plugin_id!r} not found",
             )
-        return self._resolve_plugin_asset(plugin_dir, rel_path)
+        return self._resolve_plugin_asset(plugin_dir, rel_path, ui_only=ui_only)
 
     @staticmethod
-    def _resolve_plugin_asset(plugin_dir: Path, rel_path: str) -> Path:
+    def _resolve_plugin_asset(plugin_dir: Path, rel_path: str, *, ui_only: bool = False) -> Path:
         cleaned = rel_path.strip().lstrip("/").replace("\\", "/")
         if not cleaned or any(part == ".." for part in cleaned.split("/")):
             raise OctopError(ErrorCode.NOT_FOUND, "invalid plugin UI path")
@@ -589,13 +628,14 @@ class PluginManager:
         ]
         if not cleaned.startswith("ui/") and not cleaned.startswith("dist/"):
             candidates.append(plugin_dir / "ui" / "dist" / cleaned)
+        served_root = (plugin_dir / "ui").resolve() if ui_only else plugin_dir.resolve()
         for target in candidates:
             resolved = target.resolve()
             try:
                 resolved.relative_to(plugin_dir.resolve())
             except ValueError as exc:
                 raise OctopError(ErrorCode.NOT_FOUND, "invalid plugin UI path") from exc
-            if resolved.is_file():
+            if resolved.is_file() and resolved.is_relative_to(served_root):
                 return resolved
         raise OctopError(
             ErrorCode.NOT_FOUND,

@@ -29,7 +29,7 @@ _WEB_SEARCH_TOOLS: frozenset[str] = frozenset(
     }
 )
 _MEDIA_TOOLS: frozenset[str] = frozenset({"generate_image", "generate_video"})
-_MEMORY_TOOLS: frozenset[str] = frozenset({"memory_search", "memory_get"})
+_MEMORY_TOOLS: frozenset[str] = frozenset({"memory_search", "memory_get", "memory_save"})
 _MOBILE_TOOLS: frozenset[str] = frozenset(
     {
         "mobile_screenshot",
@@ -76,8 +76,10 @@ BUILTIN_TOOL_CATALOG: tuple[BuiltinToolEntry, ...] = (
     BuiltinToolEntry("searchfree_search", "web"),
     BuiltinToolEntry("generate_image", "media"),
     BuiltinToolEntry("generate_video", "media"),
+    BuiltinToolEntry("chatgpt_image", "media"),
     BuiltinToolEntry("memory_search", "memory"),
     BuiltinToolEntry("memory_get", "memory"),
+    BuiltinToolEntry("memory_save", "memory"),
     BuiltinToolEntry("acp_runner", "misc"),
     # Octop host tools
     BuiltinToolEntry("cronjob_list", "cron"),
@@ -187,10 +189,13 @@ def builtin_tool_available(
     *,
     agent_cfg: Mapping[str, Any],
     mobile_enabled: bool = False,
+    chatgpt_image_mounted: bool = False,
 ) -> bool:
     """Whether a catalog builtin is expected to be mounted for this agent."""
     if name in _MOBILE_TOOLS:
         return mobile_enabled
+    if name == "chatgpt_image":
+        return chatgpt_image_mounted
     if name in _MEMORY_TOOLS:
         mem = agent_cfg.get("memory")
         if isinstance(mem, dict) and isinstance(mem.get("memory_enabled"), bool):

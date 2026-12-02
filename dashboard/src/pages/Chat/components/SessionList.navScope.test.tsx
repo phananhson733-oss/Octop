@@ -1,0 +1,332 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { beforeEach, vi } from "vitest";
+import type { OctopAgent } from "../../../context/AgentContext";
+import type { OctopUser } from "../../../api/modules/auth";
+import { CurrentUserProvider } from "../../../hooks/useCurrentUser";
+import { octopThreadsApi } from "../../../api/modules/octopThreads";
+import MinimalAgentSessionNav from "./MinimalAgentSessionNav";
+import SessionList from "./SessionList";
+
+function agent(
+  partial: Pick<OctopAgent, "agent_id" | "name"> &
+    Partial<Pick<OctopAgent, "kind" | "bridge">>,
+): OctopAgent {
+  return {
+    description: null,
+    persona_mbti: null,
+    default_model: null,
+    system_prompt: null,
+    template_name: null,
+    state: "running",
+    last_error: null,
+    icon: null,
+    icon_name: null,
+    icon_url: null,
+    color: null,
+    config: {},
+    ...partial,
+  };
+}
+
+const agents = [
+  agent({ agent_id: "local-expert", name: "本地专家" }),
+  agent({
+    agent_id: "bridge:c1:expert",
+    name: "云端专家",
+    bridge: true,
+  }),
+  agent({ agent_id: "local-team", name: "本地团队", kind: "team" }),
+  agent({
+    agent_id: "bridge:c1:team",
+    name: "云端团队",
+    kind: "team",
+    bridge: true,
+  }),
+];
+
+function renderList(
+  list: OctopAgent[] = agents,
+  user: Partial<OctopUser> | null = null,
+) {
+  render(
+    <MemoryRouter>
+      <CurrentUserProvider
+        user={user as OctopUser | null}
+        setUser={() => undefined}
+      >
+        <SessionList
+          agents={list}
+          sessions={[]}
+          activeId={null}
+          activeAgentId="local-expert"
+          hasMore={false}
+          loadingMore={false}
+          onLoadMore={() => undefined}
+          onFetchAllSessions={() => undefined}
+          onSelect={() => undefined}
+          onAgentSelect={() => undefined}
+          onNewChat={() => undefined}
+          onDelete={() => undefined}
+          onRename={() => undefined}
+          onPin={() => undefined}
+          onFork={() => undefined}
+        />
+      </CurrentUserProvider>
+    </MemoryRouter>,
+  );
+}
+
+const chatAndWorkbench: Partial<OctopUser> = {
+  role: "01ROLE",
+  permissions: [],
+  visible_nav: ["chat", "workbench"],
+};
+
+describe("MinimalAgentSessionNav nav scopes", () => {
+  beforeEach(() => {
+    vi.spyOn(octopThreadsApi, "list").mockResolvedValue([]);
+  });
+
+  it("filters the same expert, team, and cloud tabs", async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <MinimalAgentSessionNav
+          agents={agents}
+          activeId={null}
+          activeAgentId="local-expert"
+          activeSessions={[]}
+          onSelect={() => undefined}
+          onAgentSelect={() => undefined}
+          onNewChat={() => undefined}
+          onDeleteActive={() => undefined}
+          onRenameActive={() => undefined}
+          onPinActive={() => undefined}
+          onFork={() => undefined}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("本地专家")).toBeInTheDocument();
+    expect(screen.getByText("云端专家")).toBeInTheDocument();
+    expect(screen.queryByText("本地团队")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "云端" }));
+    expect(screen.getByText("云端专家")).toBeInTheDocument();
+    expect(screen.getByText("云端团队")).toBeInTheDocument();
+    expect(screen.queryByText("本地专家")).not.toBeInTheDocument();
+    expect(screen.queryByText("本地团队")).not.toBeInTheDocument();
+  });
+
+  it("shows only experts when the role cannot open teams or cloud", async () => {
+    render(
+      <MemoryRouter>
+        <CurrentUserProvider
+          user={chatAndWorkbench as OctopUser}
+          setUser={() => undefined}
+        >
+          <MinimalAgentSessionNav
+            agents={[agents[0]]}
+            activeId={null}
+            activeAgentId="local-expert"
+            activeSessions={[]}
+            onSelect={() => undefined}
+            onAgentSelect={() => undefined}
+            onNewChat={() => undefined}
+            onDeleteActive={() => undefined}
+            onRenameActive={() => undefined}
+            onPinActive={() => undefined}
+            onFork={() => undefined}
+          />
+        </CurrentUserProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(octopThreadsApi.list).toHaveBeenCalled());
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "专家",
+    ]);
+  });
+});
+
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <div>
+      {location.pathname}
+      {location.search}
+    </div>
+  );
+}
+
+describe("SessionList new-chat row", () => {
+  it("shows a 新建对话 row under the active expert that starts a chat", async () => {
+    const user = userEvent.setup();
+    const onNewChat = vi.fn();
+    render(
+      <MemoryRouter>
+        <SessionList
+          agents={[agents[0]]}
+          sessions={[]}
+          activeId={null}
+          activeAgentId="local-expert"
+          hasMore={false}
+          loadingMore={false}
+          onLoadMore={() => undefined}
+          onFetchAllSessions={() => undefined}
+          onSelect={() => undefined}
+          onAgentSelect={() => undefined}
+          onNewChat={onNewChat}
+          onDelete={() => undefined}
+          onRename={() => undefined}
+          onPin={() => undefined}
+          onFork={() => undefined}
+        />
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByText(/^(新建对话|chatWelcome\.newChat)$/));
+    expect(onNewChat).toHaveBeenCalledWith("local-expert");
+  });
+});
+
+describe("SessionList nav scopes", () => {
+  it("filters experts, teams, and cloud under the search box", async () => {
+    const user = userEvent.setup();
+    renderList();
+
+    expect(screen.getByRole("tab", { name: "专家" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByText("本地专家")).toBeInTheDocument();
+    expect(screen.getByText("云端专家")).toBeInTheDocument();
+    expect(screen.queryByText("本地团队")).not.toBeInTheDocument();
+    expect(screen.queryByText("云端团队")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "团队" }));
+    expect(screen.getByText("本地团队")).toBeInTheDocument();
+    expect(screen.getByText("云端团队")).toBeInTheDocument();
+    expect(screen.queryByText("本地专家")).not.toBeInTheDocument();
+    expect(screen.queryByText("云端专家")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "云端" }));
+    expect(screen.getByText("云端专家")).toBeInTheDocument();
+    expect(screen.getByText("云端团队")).toBeInTheDocument();
+    expect(screen.queryByText("本地专家")).not.toBeInTheDocument();
+    expect(screen.queryByText("本地团队")).not.toBeInTheDocument();
+  });
+
+  it("shows only experts when the role cannot open teams or cloud", () => {
+    renderList([agents[0]], chatAndWorkbench);
+
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "专家",
+    ]);
+    expect(screen.getByText("本地专家")).toBeInTheDocument();
+  });
+
+  it("hides teams when the role hides the Experts-page team tab", () => {
+    renderList([agents[0]], {
+      role: "01ROLE",
+      permissions: [],
+      visible_nav: ["chat", "experts", "workbench", "knowledge-bases"],
+      hidden_expert_tabs: ["teams", "library", "market"],
+    });
+
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "专家",
+    ]);
+  });
+
+  it("keeps a tab the role already has agents in", () => {
+    renderList(agents.slice(0, 3), chatAndWorkbench);
+
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "专家",
+      "团队",
+      "云端",
+    ]);
+  });
+
+  it("falls back to experts when the open tab's last agent goes away", async () => {
+    const user = userEvent.setup();
+    const props = {
+      sessions: [],
+      activeId: null,
+      activeAgentId: "local-expert",
+      hasMore: false,
+      loadingMore: false,
+      onLoadMore: () => undefined,
+      onFetchAllSessions: () => undefined,
+      onSelect: () => undefined,
+      onAgentSelect: () => undefined,
+      onNewChat: () => undefined,
+      onDelete: () => undefined,
+      onRename: () => undefined,
+      onPin: () => undefined,
+      onFork: () => undefined,
+    };
+    const withUser = (list: OctopAgent[]) => (
+      <MemoryRouter>
+        <CurrentUserProvider
+          user={chatAndWorkbench as OctopUser}
+          setUser={() => undefined}
+        >
+          <SessionList agents={list} {...props} />
+        </CurrentUserProvider>
+      </MemoryRouter>
+    );
+    const { rerender } = render(withUser([agents[0], agents[2]]));
+
+    await user.click(screen.getByRole("tab", { name: "团队" }));
+    expect(screen.getByText("本地团队")).toBeInTheDocument();
+
+    rerender(withUser([agents[0]]));
+    expect(screen.getByRole("tab", { name: "专家" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByText("本地专家")).toBeInTheDocument();
+  });
+
+  it("links an empty team or cloud tab to the create page", async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <Routes>
+          <Route
+            path="/chat"
+            element={
+              <SessionList
+                agents={[agent({ agent_id: "local-expert", name: "本地专家" })]}
+                sessions={[]}
+                activeId={null}
+                activeAgentId="local-expert"
+                hasMore={false}
+                loadingMore={false}
+                onLoadMore={() => undefined}
+                onFetchAllSessions={() => undefined}
+                onSelect={() => undefined}
+                onAgentSelect={() => undefined}
+                onNewChat={() => undefined}
+                onDelete={() => undefined}
+                onRename={() => undefined}
+                onPin={() => undefined}
+                onFork={() => undefined}
+              />
+            }
+          />
+          <Route path="/experts" element={<LocationProbe />} />
+          <Route path="/bridge" element={<LocationProbe />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByRole("tab", { name: "团队" }));
+    await user.click(screen.getByRole("button", { name: "创建第一个团队" }));
+    expect(screen.getByText("/experts?tab=teams")).toBeInTheDocument();
+  });
+});

@@ -24,6 +24,17 @@ class SettingsRepo:
                 (key, value),
             )
 
+    def set_if_absent(self, key: str, value: str) -> str:
+        """Atomically retain the first value; callers can detect conflicting seeds."""
+        with self._db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING",
+                (key, value),
+            )
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            assert row is not None
+            return str(row["value"])
+
     def delete(self, key: str) -> None:
         with self._db.transaction() as conn:
             conn.execute("DELETE FROM settings WHERE key = ?", (key,))

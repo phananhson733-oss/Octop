@@ -45,6 +45,8 @@ import {
   type HitlSessionPolicy,
 } from "../utils/hitlSessionPolicy";
 
+const MODELS_RETRY_MS = 5000;
+
 export function useChatComposerResources(
   resolvedAgentId: string | null | undefined,
   activeThreadId?: string | null,
@@ -67,8 +69,11 @@ export function useChatComposerResources(
       ? expert.bridge_connection_id
       : null;
   const remoteBridge = Boolean(bridgeConnectionId);
-  const expertMcpServers = teamHost || remoteBridge ? [] : expert?.mcp_servers;
+  // Peer experts carry the same composer defaults as local ones (mapped onto
+  // the shadow row). Team hosts still have no connectors.
+  const expertMcpServers = teamHost ? [] : expert?.mcp_servers;
   const expertKnowledgeBaseIds = expert?.knowledge_base_ids;
+  const expertDefaultModel = (expert?.default_model || "").trim() || null;
   const expertMcpKey = (expertMcpServers ?? []).join("\0");
   const expertKbKey = (expertKnowledgeBaseIds ?? []).join("\0");
   const isNewSession = !activeThreadId || isPendingThread(activeThreadId);
@@ -90,6 +95,9 @@ export function useChatComposerResources(
   >([]);
   const [availableModels, setAvailableModels] = useState<ResolvedModel[]>([]);
   const [modelsReady, setModelsReady] = useState(false);
+  // The last model-list fetch failed (server restarting, network): not the
+  // same as "no models configured", so the page must not say that.
+  const [modelsLoadFailed, setModelsLoadFailed] = useState(false);
   const [activeModelRef, setActiveModelRef] = useState<string | null>(null);
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [preferredModel, setPreferredModel] = useState<string | null>(null);
@@ -133,18 +141,23 @@ export function useChatComposerResources(
     if (isNewSession) composerTouchedRef.current = false;
   }, [isNewSession]);
 
-  // Auto = omit turn model; backend applies the expert default.
+  // No thread override: show the expert default (same as knowledge bases and
+  // connectors). Account preferred model only fills in when the expert is Auto.
+  // Sending still omits a selection that matches the expert default.
   useEffect(() => {
     const local = activeThreadId
       ? conversationOverrides[activeThreadId]
       : undefined;
     setSelectedModel(
-      local ? local.model : stickyModel || preferredModel || null,
+      local
+        ? local.model
+        : stickyModel || expertDefaultModel || preferredModel || null,
     );
   }, [
     resolvedAgentId,
     activeThreadId,
     stickyModel,
+    expertDefaultModel,
     preferredModel,
     conversationOverrides,
   ]);
@@ -360,20 +373,25 @@ export function useChatComposerResources(
 
   useEffect(() => {
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     setModelsReady(false);
     const loadModels = () => {
+      clearTimeout(retryTimer);
       void providerApi
         .listResolvedModels(resolvedAgentId)
         .then((data) => {
           if (!cancelled) {
             setAvailableModels(data);
+            setModelsLoadFailed(false);
             setModelsReady(true);
           }
         })
         .catch(() => {
           if (!cancelled) {
-            setAvailableModels([]);
+            // Keep the last good list; retry until the server answers.
+            setModelsLoadFailed(true);
             setModelsReady(true);
+            retryTimer = setTimeout(loadModels, MODELS_RETRY_MS);
           }
         });
     };
@@ -382,6 +400,7 @@ export function useChatComposerResources(
     window.addEventListener("focus", onFocus);
     return () => {
       cancelled = true;
+      clearTimeout(retryTimer);
       window.removeEventListener("focus", onFocus);
     };
   }, [resolvedAgentId]);
@@ -573,6 +592,7 @@ export function useChatComposerResources(
     chatKnowledgeBases,
     availableModels,
     modelsReady,
+    modelsLoadFailed,
     activeModelRef,
     handleConnectorsChange,
     handleKnowledgeBaseIdsChange,

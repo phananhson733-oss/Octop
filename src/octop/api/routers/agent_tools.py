@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from octop.api.common.agent import assert_agent_owner as _assert_agent_owner
-from octop.api.deps import current_user, get_server
+from octop.api.deps import get_server, require_permission
 from octop.i18n.domains.tools import tool_display_name
 from octop.infra.agents.plugins.plugin_tool_defaults import merge_plugins_tool_settings
 from octop.infra.agents.settings.tool_catalog import (
@@ -164,7 +164,7 @@ async def get_tool_settings(
     agent_id: str,
     request: Request,
     server: OctopServer = Depends(get_server),
-    user: Any = Depends(current_user),
+    user: Any = Depends(require_permission("tools")),
 ) -> ToolSettingsResponse:
     assert server.app_runtime is not None
     row = server.app_runtime.agent_registry.get_row(agent_id)
@@ -177,6 +177,7 @@ async def get_tool_settings(
     disabled = set(normalize_tools_disabled(agent_cfg.get("tools_disabled")))
     mobile_enabled = bool(server.config is not None and server.config.capabilities.mobile.enabled)
     team_host = is_team_agent(row)
+    chatgpt_image_mounted = server.app_runtime.agent_registry.chatgpt_image_mounted(row)
 
     tools: list[ToolSettingsItem] = []
     catalog = (
@@ -201,6 +202,7 @@ async def get_tool_settings(
                     entry.name,
                     agent_cfg=agent_cfg,
                     mobile_enabled=mobile_enabled,
+                    chatgpt_image_mounted=chatgpt_image_mounted,
                 ),
                 plugin_id=None,
             )
@@ -219,7 +221,7 @@ async def put_tool_settings(
     body: ToolSettingsPutBody,
     request: Request,
     server: OctopServer = Depends(get_server),
-    user: Any = Depends(current_user),
+    user: Any = Depends(require_permission("tools")),
 ) -> ToolSettingsResponse:
     assert server.app_runtime is not None
     row = server.app_runtime.agent_registry.get_row(agent_id)
@@ -255,7 +257,7 @@ async def patch_tool_setting(
     body: ToolSettingPatchBody,
     request: Request,
     server: OctopServer = Depends(get_server),
-    user: Any = Depends(current_user),
+    user: Any = Depends(require_permission("tools")),
 ) -> ToolSettingsResponse:
     assert server.app_runtime is not None
     row = server.app_runtime.agent_registry.get_row(agent_id)

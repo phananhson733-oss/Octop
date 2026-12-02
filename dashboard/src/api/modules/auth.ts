@@ -49,6 +49,10 @@ export interface SsoIdentity {
 
 export interface OctopUser {
   id: number;
+  /** Stable cross-instance identity supplied by the unified entry. */
+  identity_id?: string;
+  /** Verified instance + account namespace; distinct even for one linked identity. */
+  identity_scope?: string;
   username: string;
   /** Role-template public id: admin | user | custom ULID. */
   role: string;
@@ -56,6 +60,12 @@ export interface OctopUser {
   locale: string;
   /** Module permission keys; admin responses include the full catalog. */
   permissions?: string[];
+  /** Sidebar nav keys the role is limited to. Null or absent means no limit. */
+  visible_nav?: string[] | null;
+  /** Experts-page tabs the role hides ("teams" | "library" | "market"). */
+  hidden_expert_tabs?: string[] | null;
+  /** Published template the role gives its accounts an expert from. */
+  default_published_expert?: string | null;
   sso_linked?: boolean;
   sso_kind?: string | null;
   /** Linked SSO providers (multi-identity). */

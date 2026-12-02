@@ -3,12 +3,29 @@
 export type PermissionHolder = {
   role: "admin" | "user" | string;
   permissions?: string[] | null;
+  visible_nav?: string[] | null;
+  hidden_expert_tabs?: string[] | null;
 };
 
 /** Any-of module keys, or ``"admin"`` for role-only. */
 export type PermissionKeys = readonly string[] | "admin";
 
 export const PERM = {
+  skills: ["skills"],
+  subagents: ["subagents"],
+  tools: ["tools"],
+  agentPlugins: ["agent_plugins"],
+  mbti: ["mbti"],
+  memory: ["memory"],
+  /** Personalization tabs other than channels, which has its own nav item. */
+  personalization: [
+    "skills",
+    "subagents",
+    "tools",
+    "agent_plugins",
+    "mbti",
+    "memory",
+  ],
   channels: ["channels"],
   connectors: ["connectors"],
   skillPackages: ["skill_packages"],
@@ -26,10 +43,27 @@ export const PERM = {
   plugins: ["plugins"],
   securityPage: ["security", "admin_console"],
   advancedPage: ["update", "envs", "tls", "observability", "backup", "captcha"],
+  experts: ["experts"],
+  tasks: ["tasks"],
+  tokenUsage: ["token_usage"],
 } as const satisfies Record<string, readonly string[]>;
 
 /** Sidebar item key → permission keys. Shared with path guards. */
+export const PERSONALIZATION_TAB_PERMISSIONS = {
+  skills: "skills",
+  subagents: "subagents",
+  tools: "tools",
+  plugins: "agent_plugins",
+  mbti: "mbti",
+  memory: "memory",
+  channels: "channels",
+} as const;
+
 export const NAV_PERMISSIONS = {
+  experts: PERM.experts,
+  tasks: PERM.tasks,
+  "token-usage": PERM.tokenUsage,
+  personalization: PERM.personalization,
   channels: PERM.channels,
   connectors: PERM.connectors,
   "skill-packages": PERM.skillPackages,
@@ -105,11 +139,30 @@ export function canAccessKeys(
   return userCanAny(user, keys);
 }
 
+/** False when the role limits the sidebar and leaves ``navKey`` out. */
+export function navKeyVisible(
+  user: PermissionHolder | null | undefined,
+  navKey: string,
+): boolean {
+  const visible = user?.visible_nav;
+  return !visible || visible.includes(navKey);
+}
+
+/** True when the role hides the Experts-page tab ``tab``. */
+export function expertTabHidden(
+  user: PermissionHolder | null | undefined,
+  tab: string,
+): boolean {
+  return (user?.hidden_expert_tabs ?? []).includes(tab);
+}
+
 export function navAllowed(
   user: PermissionHolder | null | undefined,
   navKey: NavPermissionKey,
 ): boolean {
-  return canAccessKeys(user, NAV_PERMISSIONS[navKey]);
+  return (
+    navKeyVisible(user, navKey) && canAccessKeys(user, NAV_PERMISSIONS[navKey])
+  );
 }
 
 export function userCanKey(
@@ -160,12 +213,34 @@ export function pathPermissionKeys(pathname: string): PermissionKeys | null {
   if (pathname.startsWith("/admin/")) {
     return "admin";
   }
-  if (
-    pathname === "/personalization/channels" ||
-    pathname === "/channels" ||
-    pathname.startsWith("/personalization/channels/")
-  ) {
+  if (pathname === "/channels" || pathname.startsWith("/channels/")) {
     return PERM.channels;
+  }
+  if (
+    pathname === "/personalization" ||
+    pathname.startsWith("/personalization/") ||
+    pathname === "/skills" ||
+    pathname === "/subagents" ||
+    pathname === "/mbti" ||
+    pathname === "/memory"
+  ) {
+    const tab =
+      pathname === "/skills"
+        ? "skills"
+        : pathname === "/subagents"
+        ? "subagents"
+        : pathname === "/mbti"
+        ? "mbti"
+        : pathname === "/memory"
+        ? "memory"
+        : pathname.split("/")[2] ?? "";
+    const key =
+      PERSONALIZATION_TAB_PERMISSIONS[
+        tab as keyof typeof PERSONALIZATION_TAB_PERMISSIONS
+      ];
+    if (key) return [key];
+    if (tab) return null;
+    return [...PERM.personalization, ...PERM.channels];
   }
   if (pathname === "/connectors" || pathname.startsWith("/connectors/")) {
     return PERM.connectors;
@@ -215,6 +290,15 @@ export function pathPermissionKeys(pathname: string): PermissionKeys | null {
   // ACP: no module key this round — admin role only.
   if (pathname === "/acp" || pathname.startsWith("/acp/")) {
     return "admin";
+  }
+  if (pathname === "/experts" || pathname.startsWith("/experts/")) {
+    return PERM.experts;
+  }
+  if (pathname === "/tasks" || pathname.startsWith("/tasks/")) {
+    return PERM.tasks;
+  }
+  if (pathname === "/token-usage" || pathname.startsWith("/token-usage/")) {
+    return PERM.tokenUsage;
   }
   return null;
 }

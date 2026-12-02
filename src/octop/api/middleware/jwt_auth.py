@@ -9,6 +9,7 @@ attached as ``X-Octop-Access-Token`` on the response.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -18,11 +19,12 @@ from fastapi.responses import JSONResponse
 
 from octop.api.deps import (
     ACCESS_TOKEN_RESPONSE_HEADER,
-    authenticate_request,
     extract_raw_token,
-    is_jwt_exempt_request,
+    is_jwt_exempt_path,
     maybe_sliding_renew_token,
+    resolve_user_from_token_async,
 )
+from octop.api.middleware.api_scope import WebSocketScopeGuard, forbidden, scope_allows, scope_of
 from octop.infra.errors import OctopError
 
 _INSTALL_ATTR = "_octop_jwt_auth_installed"
@@ -33,14 +35,17 @@ def install(app: Any, server: Any) -> None:
     if getattr(app, _INSTALL_ATTR, False):
         return
     setattr(app, _INSTALL_ATTR, True)
+    app.add_middleware(WebSocketScopeGuard, server=server)
 
     @app.middleware("http")  # type: ignore[untyped-decorator]
     async def _jwt_auth(
         request: Request,
         call_next: Callable[[Request], Awaitable[Any]],
     ) -> Any:
-        path = request.url.path
-        if not path.startswith("/api/") or is_jwt_exempt_request(request):
+        # The path the router matches. ``request.url.path`` re-parses it, so an
+        # encoded ``?`` or ``#`` would cut it short of what is routed.
+        path = request.scope["path"]
+        if not path.startswith("/api/") or is_jwt_exempt_path(path):
             return await call_next(request)
 
         raw = extract_raw_token(
@@ -48,7 +53,17 @@ def install(app: Any, server: Any) -> None:
             access_token=request.query_params.get("access_token"),
         )
         try:
-            request.state.octop_user = authenticate_request(request, server)
+            if not raw:
+                from octop.infra.errors import ErrorCode
+
+                raise OctopError(ErrorCode.AUTH_FAILED, "missing credentials")
+            request.state.octop_user = await resolve_user_from_token_async(server, raw)
+            scope = await asyncio.get_running_loop().run_in_executor(
+                None, scope_of, server, request.state.octop_user
+            )
+            if scope is not None and not scope_allows(scope, request.method, path):
+                raise forbidden()
+            request.state.octop_api_scope = scope
         except OctopError as exc:
             # Middleware returns directly (skips FastAPI exception handlers).
             if exc.status >= 500:
@@ -64,7 +79,9 @@ def install(app: Any, server: Any) -> None:
         response = await call_next(request)
         if raw is not None:
             try:
-                renewed = maybe_sliding_renew_token(server, raw, request.state.octop_user)
+                renewed = await asyncio.get_running_loop().run_in_executor(
+                    None, maybe_sliding_renew_token, server, raw, request.state.octop_user
+                )
             except OctopError:
                 renewed = None
             if renewed:

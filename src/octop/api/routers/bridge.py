@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from starlette.websockets import WebSocketState
 
-from octop.api.deps import current_user, get_server, resolve_user_from_token
+from octop.api.deps import current_user, get_server, require_admin, resolve_user_from_token
 from octop.infra.errors import ErrorCode, OctopError
 
 logger = logging.getLogger(__name__)
@@ -21,7 +21,9 @@ router = APIRouter()
 
 
 class BridgeCreateBody(BaseModel):
-    peer_base_url: str = Field(..., description="Remote Octop base URL, e.g. https://cloud.example")
+    peer_base_url: str = Field(
+        ..., description="Remote GGwork base URL, e.g. https://cloud.example"
+    )
     peer_username: str = Field(..., min_length=1)
     password: str = Field(..., min_length=1)
     display_name: str = Field(
@@ -40,13 +42,13 @@ class BridgeCreateBody(BaseModel):
 
 
 class BridgeProbeBody(BaseModel):
-    peer_base_url: str = Field(..., description="Remote Octop base URL")
+    peer_base_url: str = Field(..., description="Remote GGwork base URL")
     peer_username: str = Field(..., min_length=1)
     password: str = Field(..., min_length=1)
 
 
 class BridgeConnectionProbeBody(BaseModel):
-    peer_base_url: str = Field(..., description="Remote Octop base URL")
+    peer_base_url: str = Field(..., description="Remote GGwork base URL")
     peer_username: str = Field(..., min_length=1)
     password: str | None = Field(
         default=None,
@@ -61,10 +63,10 @@ def _bridge(server: Any) -> Any:
     return rt.bridge_manager
 
 
-@router.post("/bridge/probe", summary="Probe a remote Octop (login + list experts)")
+@router.post("/bridge/probe", summary="Probe a remote GGwork (login + list experts)")
 async def probe_peer(
     body: BridgeProbeBody,
-    user: Any = Depends(current_user),
+    user: Any = Depends(require_admin()),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     """Validate remote credentials and return that account's expert list.
@@ -90,7 +92,7 @@ async def probe_peer(
 async def probe_connection(
     connection_id: str,
     body: BridgeConnectionProbeBody,
-    user: Any = Depends(current_user),
+    user: Any = Depends(require_admin()),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     """Login with the form URL/user; reuse the stored password when the field is blank."""
@@ -120,7 +122,7 @@ async def list_connections(
 @router.post("/bridge/connections", status_code=201, summary="Add a bridge connection")
 async def create_connection(
     body: BridgeCreateBody,
-    user: Any = Depends(current_user),
+    user: Any = Depends(require_admin()),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     mgr = _bridge(server)
@@ -202,7 +204,7 @@ class BridgePatchBody(BaseModel):
     peer_base_url: str | None = Field(
         default=None,
         min_length=1,
-        description="Remote Octop base URL (re-login when changed)",
+        description="Remote GGwork base URL (re-login when changed)",
     )
     peer_username: str | None = Field(
         default=None,
@@ -227,6 +229,17 @@ async def patch_connection(
 ) -> dict[str, Any]:
     mgr = _bridge(server)
     fields_set = body.model_fields_set
+    if not user.is_admin:
+        # The edit form resends the address and account unchanged; only a real change needs admin.
+        cur = mgr.get_owned(connection_id, user.id)
+        url = body.peer_base_url if "peer_base_url" in fields_set else None
+        name = body.peer_username if "peer_username" in fields_set else None
+        if (
+            (url is not None and url.strip().rstrip("/") != cur.peer_base_url.rstrip("/"))
+            or (name is not None and name.strip() != cur.peer_username)
+            or ("password" in fields_set and (body.password or "").strip())
+        ):
+            raise OctopError(ErrorCode.FORBIDDEN, "admin required")
     row = None
     meta_keys = {
         "display_name",
@@ -507,7 +520,14 @@ async def bridge_inbound_ws(
 ) -> None:
     """Peer Octop dials in; JWT is the peer user's token on this instance."""
     server = websocket.app.state.octop_server
+    # Accept before any rejection. Closing first makes uvicorn answer HTTP 403
+    # with an empty body, which the dialer misreads as "route missing".
+    await websocket.accept()
     raw = websocket.query_params.get("token")
+    if not raw:
+        header = websocket.headers.get("authorization") or ""
+        if header.lower().startswith("bearer "):
+            raw = header[7:].strip()
     if not raw:
         await websocket.close(code=4001, reason="missing token")
         return
@@ -520,7 +540,6 @@ async def bridge_inbound_ws(
     if mgr is None:
         await websocket.close(code=1011, reason="bridge not ready")
         return
-    await websocket.accept()
     try:
         await mgr.accept_inbound(websocket=websocket, user=user)
     except WebSocketDisconnect:

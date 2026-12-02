@@ -15,6 +15,8 @@ vi.mock("../api/modules/auth", () => ({
 vi.mock("../api/request", () => ({
   getAuthToken: vi.fn(() => null),
   clearAuthToken: vi.fn(),
+  watchAuthSession: vi.fn(() => () => {}),
+  setAuthStorageIdentity: vi.fn(),
 }));
 
 vi.mock("../utils/locale", () => ({
@@ -88,8 +90,8 @@ describe("AuthGuard offline boot", () => {
       </MemoryRouter>,
     );
 
-    expect(await screen.findByText("protected-shell")).toBeInTheDocument();
     await waitFor(() => {
+      expect(screen.getByText("protected-shell")).toBeInTheDocument();
       expect(authApi.getAuthStatus).toHaveBeenCalledTimes(1);
     });
     // Give route-driven navigate identity churn a tick; gate must not re-run.

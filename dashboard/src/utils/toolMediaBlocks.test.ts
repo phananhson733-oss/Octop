@@ -3,6 +3,8 @@ import {
   agentAttachmentAccessUrl,
   agentMediaPreviewUrl,
   canonicalizeMediaApiUrl,
+  collectToolMediaFromToolData,
+  extractOffloadedImagePath,
   isHostAbsoluteMediaPath,
   needsAuthBlobFetch,
   parseStructuredToolOutput,
@@ -200,5 +202,85 @@ describe("agentAttachmentAccessUrl", () => {
     expect(
       agentAttachmentAccessUrl("a1", "inbound/x.pdf", "application/pdf"),
     ).toContain("/workspace/download?");
+  });
+});
+
+describe("collectToolMediaFromToolData", () => {
+  const args = JSON.stringify({
+    file_path: "/data/.octop/agents/125VCW/temp/hook-inspection/hook.jpg",
+  });
+
+  it("shows the media-cache copy of an offloaded read_file image, not the deleted original", () => {
+    const output =
+      "[image offloaded: sha=7b41043857b9 path=/data/.octop/agents/125VCW/.media-cache/7b41043857b9ed5e.jpg size=152923B mime=image/jpeg; use read_file to retrieve bytes]";
+    const { images } = collectToolMediaFromToolData(
+      { name: "read_file", arguments: args, output },
+      "125VCW",
+    );
+    expect(images).toHaveLength(1);
+    expect(decodeURIComponent(images[0].url)).toContain(
+      ".media-cache/7b41043857b9ed5e.jpg",
+    );
+    expect(images[0].filename).toBe("hook.jpg");
+  });
+
+  it("keeps spaces in the cached path", () => {
+    const output =
+      "[image offloaded: sha=abcdef path=/data/Agent Files/.octop/agents/AG/.media-cache/abcdef.jpg size=10B mime=image/jpeg; use read_file to retrieve bytes]";
+    expect(extractOffloadedImagePath(output)).toBe(
+      "/data/Agent Files/.octop/agents/AG/.media-cache/abcdef.jpg",
+    );
+  });
+
+  it("still uses the call's path when there is no offload marker", () => {
+    const { images } = collectToolMediaFromToolData(
+      { name: "read_file", arguments: args, output: "" },
+      "125VCW",
+    );
+    expect(images).toHaveLength(1);
+    expect(decodeURIComponent(images[0].url)).toContain(
+      "temp/hook-inspection/hook.jpg",
+    );
+  });
+});
+
+// Live chats showed every clip twice (2026-11-10): send_file_to_user returns a
+// video block and also streams an attachment frame the store keeps as "file".
+describe("collectToolMediaFromToolData send_file duplicates", () => {
+  const preview =
+    "/api/agents/71WF98/media/preview?source=file%3A%2F%2F%2Fdata%2F.octop%2Fagents%2F71WF98%2Fout%2Fclip_1.mp4&mime_type=video%2Fmp4";
+  const output = JSON.stringify({
+    type: "video",
+    source: { type: "url", url: preview, media_type: "video/mp4" },
+    filename: "clip_1.mp4",
+    preview_url: preview,
+  });
+
+  it("keeps the video and drops the streamed file copy", () => {
+    const media = collectToolMediaFromToolData(
+      { name: "send_file_to_user", output },
+      "71WF98",
+      [{ url: preview, kind: "file", filename: "clip_1.mp4" }],
+    );
+
+    expect(media.videos).toHaveLength(1);
+    expect(media.files).toHaveLength(0);
+  });
+
+  it("keeps attachment files that are not the same media", () => {
+    const media = collectToolMediaFromToolData(
+      { name: "send_file_to_user", output },
+      "71WF98",
+      [
+        {
+          url: "/api/agents/71WF98/workspace/download?path=out%2Fnotes.txt",
+          kind: "file",
+          filename: "notes.txt",
+        },
+      ],
+    );
+
+    expect(media.videos).toHaveLength(1);
+    expect(media.files.map((f) => f.filename)).toEqual(["notes.txt"]);
   });
 });

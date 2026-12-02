@@ -59,6 +59,11 @@ HITL resume still uses `POST /api/agents/{agent_id}/chat/hitl/resume` (SSE).
 
 OPENAPI_TAGS: list[dict[str, str]] = [
     {
+        "name": "seo",
+        "description": "Native SEO projects and background, keyword and SERP evidence, technical "
+        "site audits, and private reports. Admin only.",
+    },
+    {
         "name": "setup",
         "description": "First-run wizard: create the admin user and optional LLM provider.",
     },
@@ -83,7 +88,7 @@ OPENAPI_TAGS: list[dict[str, str]] = [
     },
     {
         "name": "bridge",
-        "description": "Link this Octop to remote Octop instances (HTTP tunnel + remote chat).",
+        "description": "Link this GGwork to remote GGwork instances (HTTP tunnel + remote chat).",
     },
     {
         "name": "knowledge",
@@ -92,6 +97,10 @@ OPENAPI_TAGS: list[dict[str, str]] = [
     {
         "name": "internal-mcp",
         "description": "Internal MCP gateway used by harness agents (no dashboard auth).",
+    },
+    {
+        "name": "agent-mcp",
+        "description": "Authenticated MCP gateway for external agents to call GGwork experts.",
     },
     {
         "name": "channels",

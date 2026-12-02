@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+
+import pytest
+
 from octop.i18n.domains.stream import (
+    INVALID_REQUEST,
     MODEL_CALL_FAILED,
     MODEL_RETRY_FAILURE_MARK,
     PATH_OUTSIDE_ROOT,
@@ -59,6 +64,31 @@ def test_classify_auth() -> None:
         classify_stream_error_message("Error code: 401 - Incorrect API key provided")
         == "octop:stream_errors.auth"
     )
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_typed_auth_error_gets_guidance_without_error_keywords(wrapped: bool) -> None:
+    from langchain_core.exceptions import ModelAuthenticationError
+
+    error: Exception = ModelAuthenticationError("opaque credential rejection")
+    if wrapped:
+        outer = RuntimeError("request rejected")
+        outer.__cause__ = error
+        error = outer
+    assert format_stream_error(error, "zh") == stream_error_message(
+        "octop:stream_errors.auth", "zh"
+    )
+
+
+def test_classify_invalid_request_mindie_422() -> None:
+    msg = (
+        "Error code: 422 - {error:'Check open ai req parameter error',"
+        "'error_type': 'Input Validation Error'}"
+    )
+    assert classify_stream_error_message(msg) == INVALID_REQUEST
+    text = format_stream_error(msg, "zh")
+    assert "MindIE" in text or "参数" in text
+    assert "422" not in text
 
 
 def test_classify_provider_unavailable_http_status() -> None:
@@ -198,6 +228,41 @@ def test_model_retry_failure_prompt_is_specific_and_model_visible() -> None:
     assert "Do not pretend the task succeeded" in prompt
 
 
+def _challenge_page() -> str:
+    script = "x" * 3_000_000
+    return f"<html><head><title>Just a moment...</title></head><body><script>{script}</script></body></html>"
+
+
+def test_model_retry_failure_prompt_replaces_a_web_page_with_a_short_note() -> None:
+    prompt = model_retry_failure_prompt(RuntimeError(_challenge_page()), "en")
+    assert prompt.startswith(MODEL_RETRY_FAILURE_MARK)
+    assert len(prompt) < 2000
+    assert "an HTML page titled 'Just a moment...'" in prompt
+    assert "<html>" not in prompt
+    assert "HTML page" in unwrap_model_retry_message(prompt)
+
+
+def test_model_retry_failure_prompt_caps_a_long_plain_error() -> None:
+    prompt = model_retry_failure_prompt(RuntimeError("Error code: 500 - " + "y" * 50_000), "en")
+    assert len(prompt) < 5000
+    assert "characters in all" in prompt
+
+
+def test_model_retry_failure_prompt_still_classifies_before_shortening() -> None:
+    long_tail = "z" * 10_000
+    prompt = model_retry_failure_prompt(
+        RuntimeError(f"Error code: 400 - {long_tail} maximum context length is 128000 tokens"), "en"
+    )
+    assert "context" in prompt.lower()
+    assert len(prompt) < 6000
+
+
+def test_format_stream_error_shortens_a_web_page() -> None:
+    text = format_stream_error(RuntimeError(_challenge_page()), "zh")
+    assert len(text) < 500
+    assert "<html>" not in text
+
+
 def test_exception_display_message_empty_falls_back_to_type() -> None:
     assert exception_display_message(TimeoutError()) == "TimeoutError"
     assert exception_display_message(RuntimeError()) == "RuntimeError"
@@ -209,6 +274,30 @@ def test_exception_display_message_empty_falls_back_to_type() -> None:
     wrapped = RuntimeError()
     wrapped.__cause__ = ConnectionError()
     assert exception_display_message(wrapped) == "RuntimeError <- ConnectionError"
+
+
+def test_model_retry_on_failure_writes_server_log(caplog: logging.LogCaptureFixture) -> None:
+    from octop.infra.agents.manager import _model_retry_on_failure
+
+    err = RuntimeError(
+        "Error code: 422 - {error:'Check open ai req parameter error',"
+        "'error_type': 'Input Validation Error'}"
+    )
+    from octop.infra.agents.security.hitl_session import hitl_thread_scope
+    from octop.infra.utils.turn_failure import turn_model_scope
+
+    with (
+        caplog.at_level(logging.ERROR, logger="octop.infra.utils.turn_failure"),
+        hitl_thread_scope("th_mindie"),
+        turn_model_scope("mindie/qwen"),
+    ):
+        prompt = _model_retry_on_failure(err, agent_id="ag_mindie")
+    assert "turn failure kind=model_retry" in caplog.text
+    assert "agent=ag_mindie" in caplog.text
+    assert "thread=th_mindie" in caplog.text
+    assert "model=mindie/qwen" in caplog.text
+    assert "Check open ai req parameter error" in caplog.text
+    assert prompt.startswith(MODEL_RETRY_FAILURE_MARK)
 
 
 def test_format_stream_error_empty_exception_still_localized() -> None:

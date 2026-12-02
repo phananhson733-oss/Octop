@@ -6,13 +6,17 @@ import asyncio
 import gzip
 import logging
 import os
+import re
 import shutil
 import time
+from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from octop_harness.plugins.registry import PluginRegistry
 
 from octop.config import OctopConfig, load_config
 from octop.infra.agents.experts.catalog import ExpertCatalog, default_library_root
@@ -24,6 +28,9 @@ from octop.infra.db.factory import open_database, should_defer_control_plane_db
 from octop.infra.db.migrate import run_migrations
 from octop.infra.db.services import SharedServices, build_shared_services
 from octop.infra.gateway.gateway import Gateway
+from octop.infra.gateway.media.chunked_upload import sweep_chunked_uploads_forever
+from octop.infra.gateway.media.inbound_retention import sweep_inbound_media_forever
+from octop.infra.gateway.process.agent_resolve import harness_workspace_for_agent
 from octop.infra.mobile.config_probe import ensure_mobile_capabilities_probed
 from octop.infra.proactive.scheduler import ProactiveCareScheduler
 from octop.infra.proactive.service import ProactiveCareService
@@ -32,6 +39,7 @@ from octop.infra.setup.password_file import WIZARD_FILE_NAME
 from octop.infra.setup.wizard_tokens import WizardTokenStore
 from octop.infra.users.manager import UserManager
 from octop.infra.utils.paths import PathLayout
+from octop.infra.utils.process_resources import ensure_nofile_limit
 
 if TYPE_CHECKING:
     from octop.infra.auth.ldap.service import LdapAuthService
@@ -79,15 +87,69 @@ class SizeTimedRotatingFileHandler(TimedRotatingFileHandler):
             delaycompress_rotated_logs(Path(dest).parent, enabled=True, keep=Path(dest))
 
     def rotation_filename(self, default_name: str) -> str:
-        """Avoid overwriting an existing daily backup when size rolls twice same day."""
-        if not os.path.exists(default_name) and not os.path.exists(f"{default_name}.gz"):
-            return default_name
+        """Place the date before ``.log``, and avoid clobbering an existing backup.
+
+        A second size-triggered roll the same day becomes ``octop.YYYY-MM-DD.log.001``.
+        """
+        named = super().rotation_filename(default_name)
+        if not os.path.exists(named) and not os.path.exists(f"{named}.gz"):
+            return named
         index = 1
         while True:
-            candidate = f"{default_name}-{index:03d}"
+            candidate = f"{named}.{index:03d}"
             if not os.path.exists(candidate) and not os.path.exists(f"{candidate}.gz"):
                 return candidate
             index += 1
+
+
+def _dated_log_namer(default_name: str) -> str:
+    """Turn ``octop.log.2026-10-16`` into ``octop.2026-10-16.log``."""
+    directory, filename = os.path.split(default_name)
+    if "." not in filename:
+        return default_name
+    base, date = filename.rsplit(".", 1)
+    stem, ext = os.path.splitext(base)
+    if not ext or not date:
+        return default_name
+    renamed = f"{stem}.{date}{ext}"
+    return os.path.join(directory, renamed) if directory else renamed
+
+
+# ``octop.log.2026-10-16``, ``octop.log.2026-10-16-001``, and their ``.gz`` forms.
+_LEGACY_ROTATED_LOG = re.compile(r"^octop\.log\.(\d{4}-\d{2}-\d{2})(?:-(\d+))?(\.gz)?$")
+# New names plus any legacy file a rename could not move.
+_ROTATED_LOG_NAME = re.compile(
+    r"^octop\.(?:"
+    r"\d{4}-\d{2}-\d{2}\.log(?:\.\d+)?"
+    r"|"
+    r"log\.\d{4}-\d{2}-\d{2}(?:-\d+)?"
+    r")(?:\.gz)?$"
+)
+
+
+def _migrate_legacy_rotated_logs(log_dir: Path) -> None:
+    """Rename ``octop.log.YYYY-MM-DD`` to ``octop.YYYY-MM-DD.log``."""
+    if not log_dir.is_dir():
+        return
+    for entry in list(log_dir.iterdir()):
+        match = _LEGACY_ROTATED_LOG.fullmatch(entry.name)
+        if match is None or not entry.is_file():
+            continue
+        date, index, gz = match.group(1), match.group(2), match.group(3) or ""
+        index_part = f".{index}" if index else ""
+        dest = log_dir / f"octop.{date}.log{index_part}{gz}"
+        if dest.exists():
+            continue
+        with suppress(OSError):
+            entry.rename(dest)
+
+
+def _iter_rotated_logs(log_dir: Path) -> Iterator[Path]:
+    if not log_dir.is_dir():
+        return
+    for entry in log_dir.iterdir():
+        if entry.is_file() and _ROTATED_LOG_NAME.fullmatch(entry.name):
+            yield entry
 
 
 def gzip_rotated_log(path: Path) -> None:
@@ -126,11 +188,7 @@ def delaycompress_rotated_logs(
     """
     if not enabled or not log_dir.is_dir():
         return
-    plains = [
-        entry
-        for entry in log_dir.glob("octop.log.*")
-        if entry.is_file() and not entry.name.endswith(".gz")
-    ]
+    plains = [entry for entry in _iter_rotated_logs(log_dir) if not entry.name.endswith(".gz")]
     if not plains:
         return
     keep_path = max(plains, key=lambda p: p.stat().st_mtime) if keep is None else keep
@@ -161,6 +219,21 @@ def _parse_log_max_bytes() -> int:
         return DEFAULT_LOG_MAX_BYTES
 
 
+class _OctopLogFormatter(logging.Formatter):
+    """Process log line, with the active harness agent id when one is in scope."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        agent = getattr(record, "agent", None)
+        if not agent:
+            from octop_harness.observability.logging import current_log_agent_id
+
+            agent = current_log_agent_id()
+        if not agent:
+            return text
+        return f"{text} [agent={agent}]"
+
+
 def _build_log_handler(
     log_path: Path,
     retention_days: int,
@@ -178,9 +251,10 @@ def _build_log_handler(
         max_bytes=max_bytes,
         compress_rotated=compress_rotated,
     )
-    # Rotated files get a date suffix, e.g. octop.log.2026-07-16
+    # Rotated files are ``octop.YYYY-MM-DD.log`` (date before the extension).
     handler.suffix = "%Y-%m-%d"
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-5s %(name)s — %(message)s"))
+    handler.namer = _dated_log_namer
+    handler.setFormatter(_OctopLogFormatter("%(asctime)s %(levelname)-5s %(name)s — %(message)s"))
     return handler
 
 
@@ -194,8 +268,8 @@ def _purge_stale_logs(log_dir: Path, retention_days: int) -> None:
     if retention_days <= 0:
         return
     cutoff = time.time() - retention_days * 86400
-    for entry in log_dir.glob("octop.log.*"):
-        if entry.is_file() and entry.stat().st_mtime < cutoff:
+    for entry in _iter_rotated_logs(log_dir):
+        if entry.stat().st_mtime < cutoff:
             with suppress(OSError):
                 entry.unlink()
 
@@ -221,6 +295,9 @@ class AppRuntime:
     trajectory_service: TrajectoryService | None = None
     history_archive: Any | None = None
     bridge_manager: Any | None = None
+    seo_audits: Any | None = None
+    page_runs: Any | None = None
+    memory_idle_release: Any | None = None
 
     def replace_services(self, services: SharedServices, config: OctopConfig) -> None:
         """Retarget all runtime singletons onto a new SharedServices / config.
@@ -242,10 +319,15 @@ class AppRuntime:
             from octop.infra.history.trajectory.store import TrajectoryStore  # noqa: PLC0415
 
             self.trajectory_service.replace_store(TrajectoryStore(services.trajectory_event_repo))
+        if self.seo_audits is not None:
+            self.seo_audits.repos = services.repos
 
 
 class OctopServer:
     def __init__(self, home: Path | None = None) -> None:
+        from octop.infra.users.expert_assignment import ExpertAssignments
+
+        self.expert_assignments = ExpertAssignments()
         self._home = home or PathLayout.from_env().root
         self.paths = PathLayout(self._home)
         self.config: OctopConfig | None = None
@@ -258,6 +340,8 @@ class OctopServer:
         self._started = False
         self._started_at: int | None = None
         self._sso_service: SsoService | None = None
+        self._upload_sweeper: asyncio.Task[None] | None = None
+        self._inbound_sweeper: asyncio.Task[None] | None = None
         self._ldap_service: LdapAuthService | None = None
         self._ldap_bind_throttle: LdapBindThrottle | None = None
         self._ldap_bind_throttle_services: SharedServices | None = None
@@ -336,6 +420,12 @@ class OctopServer:
 
         apply_env_file(env_file_path(self.paths.root))
         self._setup_logging()
+        ensure_nofile_limit()
+        from octop.infra.backend.grep_safety import install_safe_grep_fallback  # noqa: PLC0415
+        from octop.infra.backend.shell_output import install_shell_output_decoding  # noqa: PLC0415
+
+        install_safe_grep_fallback()
+        install_shell_output_decoding()
         config = ensure_mobile_capabilities_probed(self.paths.config)
         self.config = config
 
@@ -353,6 +443,7 @@ class OctopServer:
         )
         self.plugin_manager.seed_bundled()
         self.plugin_manager.load_installed(install_deps=True)
+        self._apply_plugin_channels()
 
         import time  # noqa: PLC0415
 
@@ -461,6 +552,7 @@ class OctopServer:
             repos=self.services.repos,
             trajectory_service=trajectory_service,
             history_archive=history_archive,
+            channel_workers=config.channel_workers,
         )
         await gateway.boot()
 
@@ -520,6 +612,7 @@ class OctopServer:
         registry.set_proactive_scheduler(proactive_scheduler)
 
         await registry.boot()
+        registry.schedule_idle_reclaim_sweep()
         await gateway.refresh_media_backends()
 
         user_mgr = UserManager(self.services)
@@ -565,8 +658,43 @@ class OctopServer:
             history_archive=history_archive,
             bridge_manager=bridge_mgr,
         )
-        from octop.infra.knowledge.jobs import resume_pending_index_jobs  # noqa: PLC0415
+        from octop.infra.gateway.page_runs import PageRuns  # noqa: PLC0415
 
+        # Agent turns started from workbench pages run through the same delivery as cron.
+        self.app_runtime.page_runs = PageRuns(gateway=gateway, delivery=cron_delivery)
+        from octop.infra.seo.audit.render import open_chromium_renderer  # noqa: PLC0415
+        from octop.infra.seo.audit.runner import SeoAuditRunner  # noqa: PLC0415
+
+        # Picks up queued audits and the ones a stopped process left running.
+        self.app_runtime.seo_audits = SeoAuditRunner(
+            self.services.repos, renderer_factory=open_chromium_renderer
+        )
+        self.app_runtime.seo_audits.start()
+        if self.services.config.database.is_postgresql:
+            from octop.infra.agents.memory.idle_release import (  # noqa: PLC0415
+                IdleConnectionRelease,
+                running_agent_memories,
+            )
+
+            # Idle agents would otherwise each pin a pooler connection for their memory.
+            self.app_runtime.memory_idle_release = IdleConnectionRelease(
+                lambda: running_agent_memories(registry)
+            )
+            self.app_runtime.memory_idle_release.start()
+        from octop.infra.knowledge.gate import (  # noqa: PLC0415
+            warn_if_local_embedding_deps_missing,
+        )
+        from octop.infra.knowledge.jobs import resume_pending_index_jobs  # noqa: PLC0415
+        from octop.infra.knowledge.ocr import warn_if_local_ocr_deps_missing  # noqa: PLC0415
+
+        warn_if_local_embedding_deps_missing(
+            self.services.settings_repo.get,
+            self.services.provider_repo,
+        )
+        warn_if_local_ocr_deps_missing(
+            self.services.settings_repo.get,
+            self.services.provider_repo,
+        )
         resume_pending_index_jobs(self.services)
 
         # Resume Bridge links that opted into auto-reconnect (best-effort).
@@ -575,6 +703,66 @@ class OctopServer:
                 await bridge_mgr.resume_auto_connections()
 
         asyncio.create_task(_resume_bridges(), name="bridge-auto-resume")
+        self._upload_sweeper = asyncio.create_task(
+            sweep_chunked_uploads_forever(), name="chunked-upload-sweep"
+        )
+        if config.inbound_media_retention_days > 0:
+
+            def _running_workspaces() -> list[tuple[str, Any]]:
+                found: list[tuple[str, Any]] = []
+                for row in registry.list_rows():
+                    workspace = harness_workspace_for_agent(registry, row.agent_id)
+                    if workspace is not None:
+                        found.append((row.agent_id, workspace))
+                return found
+
+            self._inbound_sweeper = asyncio.create_task(
+                sweep_inbound_media_forever(
+                    _running_workspaces,
+                    retention_days=config.inbound_media_retention_days,
+                ),
+                name="inbound-media-retention",
+            )
+
+    async def refresh_plugin_channels(self) -> None:
+        """Reconcile only changed kinds and report registration failures to callers."""
+        from octop.infra.errors import ErrorCode, OctopError
+        from octop.infra.gateway.plugin_channels import (
+            changed_plugin_channel_kinds,
+            current_registration_errors,
+        )
+
+        changed = changed_plugin_channel_kinds(PluginRegistry())
+        if self.app_runtime is not None:
+            await self.app_runtime.gateway.reload_plugin_channels(
+                self._apply_plugin_channels, kinds=changed
+            )
+        else:
+            self._apply_plugin_channels()
+        errors = current_registration_errors()
+        if errors:
+            raise OctopError(
+                ErrorCode.PLUGIN_INSTALL_FAILED,
+                "plugin channel registration failed",
+                details={"registration_errors": errors},
+            )
+
+    def _apply_plugin_channels(self) -> None:
+        """Register plugin-contributed channel kinds with the gateway.
+
+        Called after every plugin load/reload so channel kinds are always in
+        sync with the plugin registry. Best-effort: a failure in one plugin's
+        registration never blocks boot (already handled inside
+        ``apply_plugin_channels``).
+        """
+        if self.plugin_manager is None:
+            return
+        try:
+            from octop.infra.gateway.plugin_channels import apply_plugin_channels  # noqa: PLC0415
+
+            apply_plugin_channels(registry=PluginRegistry())
+        except Exception:
+            logger.exception("applying plugin channel kinds failed")
 
     def _emit_wizard_password(self, *, user_count: int) -> None:
         config = self.config
@@ -609,12 +797,23 @@ class OctopServer:
     async def stop(self) -> None:
         if not self._started:
             return
+        for sweeper in (self._upload_sweeper, self._inbound_sweeper):
+            if sweeper is not None:
+                sweeper.cancel()
+                with suppress(asyncio.CancelledError):
+                    await sweeper
+        self._upload_sweeper = None
+        self._inbound_sweeper = None
         try:
             from octop.infra.connectors.gateway import agently_auth
 
             await agently_auth.close()
             if self.app_runtime is not None:
                 rt = self.app_runtime
+                if rt.seo_audits is not None:
+                    await rt.seo_audits.stop()
+                if rt.memory_idle_release is not None:
+                    await rt.memory_idle_release.stop()
                 await rt.proactive_scheduler.shutdown()
                 await rt.cron_manager.shutdown()
                 await rt.gateway.shutdown()
@@ -649,6 +848,7 @@ class OctopServer:
         retention_days = _parse_log_retention_days()
         max_bytes = _parse_log_max_bytes()
         compress_rotated = _parse_log_compress()
+        _migrate_legacy_rotated_logs(log_dir)
         handler = _build_log_handler(
             log_path,
             retention_days,

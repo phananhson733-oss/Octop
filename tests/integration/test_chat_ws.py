@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -66,7 +66,9 @@ async def _turn_then_rebind(
             }
         )
         first = await ws_a.receive_json()
-        assert first.get("type") == "token"
+        while first.get("type") != "token":
+            # Skip steer protocol frames (turn.started, …) — harness chunks only.
+            first = await ws_a.receive_json()
         assert first.get("content") == "first"
     # A is closed; turn is blocked on gate_release (still active, not cancelled).
 
@@ -125,7 +127,11 @@ async def _turn_with_second_subscriber(
                 "thread_id": thread_id,
             }
         )
-        a_frames.append(await ws_a.receive_json())
+        first = await ws_a.receive_json()
+        while first.get("type") != "token":
+            # Skip steer protocol frames (turn.started, …) — harness chunks only.
+            first = await ws_a.receive_json()
+        a_frames.append(first)
         async with _chat_ws(c, aid, auth) as ws_b:
             await ws_b.send_json({"type": "subscribe", "thread_id": thread_id})
             b_frames.append(await ws_b.receive_json())
@@ -189,6 +195,56 @@ async def test_ws_concurrent_subscribers_both_receive_later_chunks(env: Any) -> 
     assert b_frames[0] == {"type": "turn_status", "thread_id": tid, "active": True}
     assert [f.get("content") for f in b_frames if f.get("type") == "token"] == ["second"]
     assert b_frames[-1].get("type") == "done"
+
+
+async def test_ws_steer_first_frame_on_new_connection_keeps_stream(env: Any) -> None:
+    """A steer sent as a fresh connection's first user_turn must reach that socket.
+
+    hub.subscribe used to run after _maybe_admit_steer — and was skipped
+    entirely for steered frames — so steer.queued plus the running turn's
+    tail were dropped when the original connection was already gone.
+    """
+    c, srv, _fake, alice_auth, _bob_auth, aid = env
+    create = await c.post(f"/api/agents/{aid}/threads", headers=alice_auth)
+    tid = create.json()["thread_id"]
+    agent = srv.app_runtime.agent_registry.get_agent(aid)
+
+    gate = asyncio.Event()
+
+    async def slow_stream(request: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        yield {"type": "token", "node": "agent", "content": "first"}
+        await gate.wait()
+        yield {"type": "token", "node": "agent", "content": "second"}
+
+    agent.stream = slow_stream
+
+    async with _chat_ws(c, aid, alice_auth) as ws_a:
+        await ws_a.send_json({"type": "user_turn", "text": "slow please", "thread_id": tid})
+        first = await ws_a.receive_json()
+        while first.get("type") != "token":
+            first = await ws_a.receive_json()
+    # A is closed; the turn stays active, blocked on the gate.
+
+    async with _chat_ws(c, aid, alice_auth) as ws_b:
+        await ws_b.send_json(
+            {
+                "type": "user_turn",
+                "text": "steer this",
+                "thread_id": tid,
+                "delivery": "auto",
+                "client_pending_id": "cpid-steer-1",
+            }
+        )
+        ack = await ws_b.receive_json()
+        assert ack["type"] == "steer.ack"
+        assert ack["status"] == "queued"
+        gate.set()
+        frames = await ws_b.drain_turn()
+
+    types = [f.get("type") for f in frames]
+    assert "steer.queued" in types
+    assert [f.get("content") for f in frames if f.get("type") == "token"] == ["second"]
+    assert frames[-1].get("type") == "done"
 
 
 async def test_ws_two_threads_do_not_cross_stream(env: Any) -> None:
@@ -337,6 +393,97 @@ async def test_ws_cancel_frame_cancels_active_turn(env: Any) -> None:
     assert cancel_spy.call_args.args[1] == tid
 
 
+async def test_ws_cancel_stops_hitl_resume_and_frees_the_thread(env: Any) -> None:
+    """Stop during a dashboard HITL resume with a parked steer.
+
+    The resume job is cancelled, and the thread's steer state ends, so the
+    next message is not rejected as ``turn_already_cancelled``.
+    """
+    c, srv, _fake, alice_auth, _bob_auth, aid = env
+    create = await c.post(f"/api/agents/{aid}/threads", headers=alice_auth)
+    tid = create.json()["thread_id"]
+    gateway = srv.app_runtime.gateway
+    steer = gateway.steer
+    turn_id, _seq, _ = steer.begin_turn(tid)
+    steer.admit(
+        tid,
+        text="也看看第二部",
+        client_pending_id="cp-1",
+        expected_turn_id=turn_id,
+        delivery="steer",
+    )
+    assert steer.has_pending(tid)
+    steer.set_phase(tid, "hitl_paused")
+    hitl = gateway.processor.hitl_coordinator
+    job = MagicMock()
+    job.thread_id = tid
+    hitl.track_resume_job(job)
+    try:
+        async with _chat_ws(c, aid, alice_auth) as ws:
+            await ws.send_json({"type": "cancel", "thread_id": tid})
+        for _ in range(40):
+            if job.cancel.called:
+                break
+            await asyncio.sleep(0.01)
+        job.cancel.assert_called_once()
+        assert steer.is_active(tid) is False
+    finally:
+        hitl.forget_resume_job(job)
+
+
+async def test_hitl_resume_after_sse_disconnect_reaches_a_reloaded_page(env: Any) -> None:
+    """Real hub: the SSE client leaves mid-resume, a new page subscribes over WS."""
+    from octop.api.routers.chat.routes import iter_dashboard_hitl_resume_sse
+
+    c, srv, _fake, alice_auth, _bob_auth, aid = env
+    create = await c.post(f"/api/agents/{aid}/threads", headers=alice_auth)
+    tid = create.json()["thread_id"]
+    gate = asyncio.Event()
+
+    async def resume(**_kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+        yield {"type": "token", "content": "开始评了"}
+        await gate.wait()
+        yield {"type": "token", "content": "评完了"}
+
+    processor = MagicMock()
+    processor.iter_hitl_resume_chunks = resume
+    first = asyncio.Event()
+
+    async def consume() -> None:
+        async for _frame in iter_dashboard_hitl_resume_sse(
+            server=srv,
+            processor=processor,
+            hitl_coordinator=srv.app_runtime.gateway.processor.hitl_coordinator,
+            agent_id=aid,
+            thread_id=tid,
+            user_id=1,
+            decisions=[{"type": "respond", "message": "先评"}],
+            pending=None,
+            session_key="sk",
+            channel_type="dashboard",
+            locale="zh",
+            is_disconnected=AsyncMock(return_value=False),
+        ):
+            first.set()
+
+    sse = asyncio.create_task(consume())
+    await asyncio.wait_for(first.wait(), 2)
+    sse.cancel()  # the page reloaded
+    with pytest.raises(asyncio.CancelledError):
+        await sse
+
+    async with _chat_ws(c, aid, alice_auth) as ws:
+        await ws.send_json({"type": "subscribe", "thread_id": tid})
+        assert await ws.receive_json() == {"type": "turn_status", "thread_id": tid, "active": True}
+        gate.set()
+        frames: list[dict[str, Any]] = []
+        while not frames or frames[-1].get("type") != "turn.ended":
+            frames.append(await asyncio.wait_for(ws.receive_json(), 5))
+    tokens = [f["content"] for f in frames if f.get("type") == "token"]
+    assert tokens == ["评完了"]
+    assert frames[-1] == {"type": "turn.ended", "thread_id": tid}
+
+
 async def test_ws_emits_error_frame_on_exception(env: Any) -> None:
     c, srv, _fake, alice_auth, _bob_auth, aid = env
     agent = srv.app_runtime.agent_registry.get_agent(aid)
@@ -344,6 +491,23 @@ async def test_ws_emits_error_frame_on_exception(env: Any) -> None:
 
     chunks = await _consume_ws_turn(c, aid, alice_auth, text="err")
     assert chunks[-1]["type"] == "error"
+
+
+async def test_ws_auth_failure_has_actionable_error_and_releases_turn(env: Any) -> None:
+    from langchain_core.exceptions import ModelAuthenticationError
+
+    from octop.i18n.domains.stream import AUTH, stream_error_message
+
+    c, srv, _fake, alice_auth, _bob_auth, aid = env
+    agent = srv.app_runtime.agent_registry.get_agent(aid)
+    agent.raise_on_stream = ModelAuthenticationError("opaque credential rejection")
+    frames = await _consume_ws_turn(c, aid, alice_auth, text="check auth")
+    error = next(frame for frame in frames if frame.get("type") == "error")
+    assert error["message"] in (stream_error_message(AUTH, "zh"), stream_error_message(AUTH, "en"))
+    # A corrected credential can be used by the very next turn.
+    agent.raise_on_stream = None
+    following = await _consume_ws_turn(c, aid, alice_auth, text="try after fixing credentials")
+    assert not any(frame.get("type") == "error" for frame in following)
 
 
 async def test_ws_bad_agent_rejected(env: Any) -> None:

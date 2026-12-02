@@ -32,7 +32,7 @@ export function isPinnedToolUiMessage(message: ChatMessage): boolean {
     pluginId,
     parsed,
   });
-  return reg != null && reg.id !== "default" && reg.pluginId !== "builtin";
+  return reg != null && reg.id !== "default";
 }
 
 /** Split rich-UI tools out of the foldable process summary. */
@@ -57,9 +57,10 @@ export function partitionPinnedTools(split: AssistantTurnSplit): {
       tools: split.tools.filter((m) => !pinnedIds.has(m.id)),
       thinkings: split.thinkings,
       processSteps: split.processSteps.filter(
-        (s) => s.kind === "thinking" || !pinnedIds.has(s.message.id),
+        (step) => step.kind !== "tool" || !pinnedIds.has(step.message.id),
       ),
       answerMessage: split.answerMessage,
+      errorMessages: split.errorMessages,
     },
   };
 }

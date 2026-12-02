@@ -6,10 +6,14 @@ import AvatarDropdown from "../components/AvatarDropdown";
 import AppVersionBadge from "../components/AppVersionBadge";
 import CurrentVersionBadge from "../components/CurrentVersionBadge";
 import { ArrowRightLeft, ChevronDown, X } from "lucide-react";
-import { useTheme } from "../context/ThemeContext";
+import BrandWordmark, {
+  BRAND_NAME,
+  brandMarkSrc,
+} from "../components/BrandWordmark";
 import { useLayoutMode } from "../context/LayoutModeContext";
 import { useUserRole } from "../hooks/useUserRole";
 import { useCurrentUser, useSetCurrentUser } from "../hooks/useCurrentUser";
+import { navKeyVisible } from "../utils/permissions";
 import { useUpdateStatus } from "../hooks/useUpdateStatus";
 import { prefetchRoute } from "../routes/prefetch";
 import { useServerCapabilities } from "../hooks/useServerCapabilities";
@@ -37,6 +41,7 @@ import { sectionsFromLayout, type SidebarNavLayout } from "./sidebarNavLayout";
 import SidebarNavCustomizer from "./SidebarNavCustomizer";
 import styles from "./Sidebar.module.less";
 import { typeSize } from "../utils/mobileTypeScale";
+import { useWorkbenchPages } from "../plugins/workbenchPages";
 import { DESKTOP_DRAG_REGION_CLASS } from "../utils/desktopChrome";
 
 const NAV_GROUPS_STORAGE_KEY = "octop:sidebar-nav-groups";
@@ -125,8 +130,9 @@ function NavItemButton({
   active,
   isMobile,
   onNavigate,
-  onExpandChatRail,
-  showChatRailExpand,
+  onToggleChatRail,
+  showChatRailToggle,
+  chatRailOpen,
   role,
   hasUpdate,
   t,
@@ -135,15 +141,20 @@ function NavItemButton({
   active: boolean;
   isMobile?: boolean;
   onNavigate: (path: string) => void;
-  onExpandChatRail?: () => void;
-  showChatRailExpand?: boolean;
+  onToggleChatRail?: () => void;
+  showChatRailToggle?: boolean;
+  /** History rail is currently visible (classic chat route, panel open). */
+  chatRailOpen?: boolean;
   role: string | null;
   hasUpdate: boolean;
   t: TFunction<"translation", undefined>;
 }) {
-  const showExpand = Boolean(
-    showChatRailExpand && item.key === "chat" && onExpandChatRail,
+  const showToggle = Boolean(
+    showChatRailToggle && item.key === "chat" && onToggleChatRail,
   );
+  const railLabel = chatRailOpen
+    ? t("chat.collapseHistorySidebar", "收起对话历史")
+    : t("chat.expandHistorySidebar", "展开对话历史");
 
   return (
     <div
@@ -173,7 +184,7 @@ function NavItemButton({
             : "var(--fn-text-secondary)",
           fontSize: typeSize(14, isMobile),
           fontWeight: active ? 500 : 400,
-          paddingRight: showExpand ? 4 : 12,
+          paddingRight: showToggle ? 4 : 12,
         }}
       >
         <span
@@ -211,8 +222,6 @@ function NavItemButton({
               style={{
                 fontSize: typeSize(9, isMobile),
                 fontWeight: 600,
-                color: "#fff",
-                backgroundColor: "#ff4d4f",
                 padding: "1px 4px",
                 borderRadius: "2px",
                 whiteSpace: "nowrap",
@@ -227,16 +236,17 @@ function NavItemButton({
           )}
         </span>
       </button>
-      {showExpand ? (
+      {showToggle ? (
         <button
           type="button"
           className={styles.chatRailExpandBtn}
           onClick={(e) => {
             e.stopPropagation();
-            onExpandChatRail?.();
+            onToggleChatRail?.();
           }}
-          aria-label={t("chat.expandHistorySidebar", "展开对话历史")}
-          title={t("chat.expandHistorySidebar", "展开对话历史")}
+          aria-expanded={Boolean(chatRailOpen)}
+          aria-label={railLabel}
+          title={railLabel}
         >
           <ArrowRightLeft size={14} strokeWidth={1.8} aria-hidden />
         </button>
@@ -249,8 +259,9 @@ function NavList({
   sections,
   selectedKey,
   onNavigate,
-  onExpandChatRail,
-  showChatRailExpand,
+  onToggleChatRail,
+  showChatRailToggle,
+  chatRailOpen,
   isMobile,
   isGroupCollapsed,
   toggleGroup,
@@ -261,8 +272,9 @@ function NavList({
   sections: NavSection[];
   selectedKey: string;
   onNavigate: (path: string) => void;
-  onExpandChatRail?: () => void;
-  showChatRailExpand?: boolean;
+  onToggleChatRail?: () => void;
+  showChatRailToggle?: boolean;
+  chatRailOpen?: boolean;
   isMobile?: boolean;
   isGroupCollapsed: (groupId: string) => boolean;
   toggleGroup: (groupId: string) => void;
@@ -318,8 +330,9 @@ function NavList({
                     active={selectedKey === item.key}
                     isMobile={isMobile}
                     onNavigate={onNavigate}
-                    onExpandChatRail={onExpandChatRail}
-                    showChatRailExpand={showChatRailExpand}
+                    onToggleChatRail={onToggleChatRail}
+                    showChatRailToggle={showChatRailToggle}
+                    chatRailOpen={chatRailOpen}
                     role={role}
                     hasUpdate={hasUpdate}
                     t={t}
@@ -360,8 +373,9 @@ function NavList({
                     active={selectedKey === item.key}
                     isMobile={isMobile}
                     onNavigate={onNavigate}
-                    onExpandChatRail={onExpandChatRail}
-                    showChatRailExpand={showChatRailExpand}
+                    onToggleChatRail={onToggleChatRail}
+                    showChatRailToggle={showChatRailToggle}
+                    chatRailOpen={chatRailOpen}
                     role={role}
                     hasUpdate={hasUpdate}
                     t={t}
@@ -385,7 +399,6 @@ export default function Sidebar({
   const navigate = useNavigate();
   const location = useLocation();
   const { t } = useTranslation();
-  const { isDark } = useTheme();
   const role = useUserRole();
   const user = useCurrentUser();
   const setUser = useSetCurrentUser();
@@ -394,9 +407,10 @@ export default function Sidebar({
   const { layoutMode, minimalPane, setMinimalPane } = useLayoutMode();
   const isMinimal = layoutMode === "minimal";
   const onChatPath = isChatPath(location.pathname);
+  const workbenchPluginPages = useWorkbenchPages().length > 0;
   const catalog = useMemo(
-    () => buildNavSections(user, { mobileEnabled }),
-    [user, mobileEnabled],
+    () => buildNavSections(user, { mobileEnabled, workbenchPluginPages }),
+    [user, mobileEnabled, workbenchPluginPages],
   );
   const [savedLayout, setSavedLayout] = useState<SidebarNavLayout | null>(null);
   const [customizerOpen, setCustomizerOpen] = useState(false);
@@ -425,12 +439,11 @@ export default function Sidebar({
     };
   }, [user]);
   const [chatSidebarOpen, setChatSidebarOpen] = useChatSidebarOpen();
-  const showChatRailExpand = !isMinimal && !chatSidebarOpen;
+  // Classic only: keep the control beside Chat whether the history rail is open or closed.
+  const showChatRailToggle = !isMinimal;
+  const chatRailOpen = showChatRailToggle && onChatPath && chatSidebarOpen;
 
   const isRailCollapsed = collapsed && !isMobile;
-  const wordmarkSrc = isDark
-    ? "/logo_horizontal_white.png"
-    : "/logo_horizontal_dark.png";
 
   const selectMinimalPane = useCallback(
     (pane: MinimalNavPane, opts?: { expand?: boolean }) => {
@@ -469,21 +482,27 @@ export default function Sidebar({
     if (isMobile) onToggle();
   };
 
-  const handleExpandChatRail = useCallback(() => {
+  const handleToggleChatRail = useCallback(() => {
     if (isMinimal) {
       selectMinimalPane("records", { expand: true });
       return;
     }
+    if (onChatPath && chatSidebarOpen) {
+      setChatSidebarOpen(false);
+      return;
+    }
     window.dispatchEvent(new Event(EXPAND_CHAT_RAIL_EVENT));
     setChatSidebarOpen(true);
-    if (!window.location.pathname.startsWith("/chat")) {
+    if (!onChatPath) {
       navigate("/chat");
     }
     if (isMobile) onToggle();
   }, [
+    chatSidebarOpen,
     isMinimal,
     isMobile,
     navigate,
+    onChatPath,
     onToggle,
     selectMinimalPane,
     setChatSidebarOpen,
@@ -491,19 +510,21 @@ export default function Sidebar({
 
   const brandInner = (
     <>
-      <img
-        src={isRailCollapsed ? "/pwa-192.png" : wordmarkSrc}
-        alt="Octop"
-        style={{
-          height: isRailCollapsed ? 32 : isMobile ? 38 : 36,
-          width: isRailCollapsed ? 32 : "auto",
-          maxWidth: isRailCollapsed ? 32 : isMobile ? 190 : 160,
-          objectFit: "contain",
-          display: "block",
-          flexShrink: 0,
-          borderRadius: isRailCollapsed ? 8 : undefined,
-        }}
-      />
+      {isRailCollapsed ? (
+        <img
+          src={brandMarkSrc(32)}
+          alt={BRAND_NAME}
+          style={{
+            height: 32,
+            width: 32,
+            objectFit: "contain",
+            display: "block",
+            flexShrink: 0,
+          }}
+        />
+      ) : (
+        <BrandWordmark size={isMobile ? 32 : 30} />
+      )}
       {!isRailCollapsed && !isMobile && (
         <>
           <CurrentVersionBadge isMobile={isMobile} />
@@ -529,7 +550,9 @@ export default function Sidebar({
         placement="sidebar"
         compact={isRailCollapsed}
         onBeforeOpenSettings={isMobile && !collapsed ? onToggle : undefined}
-        onCustomizeNav={() => setCustomizerOpen(true)}
+        onCustomizeNav={
+          user?.visible_nav ? undefined : () => setCustomizerOpen(true)
+        }
       />
     </div>
   );
@@ -548,6 +571,9 @@ export default function Sidebar({
   const namedSections = navSections.filter((section) => section.id);
   const firstNamed = namedSections[0];
   const settingsPaneLabel = firstNamed ? navSectionLabel(firstNamed, t) : null;
+  // A role without chat has no records pane, whatever pane was last picked.
+  const chatVisible = navKeyVisible(user, "chat");
+  const shownPane = chatVisible ? minimalPane : "settings";
   const groupedItems = namedSections.flatMap((section) =>
     section.id && isGroupCollapsed(section.id) ? [] : section.items,
   );
@@ -558,14 +584,15 @@ export default function Sidebar({
     }
   }, [isMinimal, settingsPaneLabel, minimalPane, setMinimalPane]);
 
-  const paneToggle = settingsPaneLabel ? (
-    <SidebarMinimalPaneToggle
-      settingsLabel={settingsPaneLabel}
-      minimalPane={minimalPane}
-      collapsed={isRailCollapsed}
-      onSelect={selectMinimalPane}
-    />
-  ) : null;
+  const paneToggle =
+    settingsPaneLabel && chatVisible ? (
+      <SidebarMinimalPaneToggle
+        settingsLabel={settingsPaneLabel}
+        minimalPane={minimalPane}
+        collapsed={isRailCollapsed}
+        onSelect={selectMinimalPane}
+      />
+    ) : null;
 
   const classicNavBody = isRailCollapsed ? (
     <div style={{ padding: "8px 0" }}>
@@ -588,8 +615,9 @@ export default function Sidebar({
       sections={navSections}
       selectedKey={selectedKey}
       onNavigate={handleNavigate}
-      onExpandChatRail={handleExpandChatRail}
-      showChatRailExpand={showChatRailExpand}
+      onToggleChatRail={handleToggleChatRail}
+      showChatRailToggle={showChatRailToggle}
+      chatRailOpen={chatRailOpen}
       isMobile={isMobile}
       isGroupCollapsed={isGroupCollapsed}
       toggleGroup={toggleGroup}
@@ -609,7 +637,7 @@ export default function Sidebar({
             t={t}
           />
           {paneToggle}
-          {minimalPane === "settings" ? (
+          {shownPane === "settings" ? (
             <SidebarCollapsedIconNav
               items={groupedItems}
               selectedKey={selectedKey}
@@ -627,8 +655,8 @@ export default function Sidebar({
               sections={navSections}
               selectedKey={selectedKey}
               onNavigate={handleNavigate}
-              onExpandChatRail={handleExpandChatRail}
-              showChatRailExpand={false}
+              onToggleChatRail={handleToggleChatRail}
+              showChatRailToggle={false}
               isMobile={isMobile}
               isGroupCollapsed={isGroupCollapsed}
               toggleGroup={toggleGroup}
@@ -638,7 +666,7 @@ export default function Sidebar({
           </div>
           <div
             className={styles.minimalSettingsPane}
-            hidden={minimalPane !== "settings"}
+            hidden={shownPane !== "settings"}
           >
             <NavList
               sections={navSections}
@@ -662,9 +690,9 @@ export default function Sidebar({
       <div
         id={CHAT_HISTORY_RAIL_ID}
         className={styles.minimalRecordsPane}
-        hidden={isRailCollapsed || minimalPane !== "records"}
+        hidden={isRailCollapsed || shownPane !== "records"}
       >
-        {!onChatPath ? <MinimalRecordsHost /> : null}
+        {!onChatPath && chatVisible ? <MinimalRecordsHost /> : null}
       </div>
     </div>
   );
@@ -743,8 +771,7 @@ export default function Sidebar({
         <div
           style={{
             flex: 1,
-            overflow:
-              isMinimal && minimalPane === "records" ? "hidden" : "auto",
+            overflow: isMinimal && shownPane === "records" ? "hidden" : "auto",
             minHeight: 0,
             display: "flex",
             flexDirection: "column",
@@ -803,7 +830,7 @@ export default function Sidebar({
         style={{
           flex: 1,
           minHeight: 0,
-          overflowY: isMinimal && minimalPane === "records" ? "hidden" : "auto",
+          overflowY: isMinimal && shownPane === "records" ? "hidden" : "auto",
           overflowX: "hidden",
           display: "flex",
           flexDirection: "column",

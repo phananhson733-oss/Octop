@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
+from starlette.staticfiles import NotModifiedResponse
 
 from octop.api.common.agent import assert_agent_owner as _assert_agent_owner
 from octop.api.deps import current_user, get_server, require_permission
@@ -22,6 +24,7 @@ from octop.infra.agents.plugins.plugin_tool_defaults import (
 )
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.server import OctopServer
+from octop.infra.users.plugin_access import assert_plugin_ui_allowed, plugin_ui_grants
 
 router = APIRouter(prefix="/plugins", tags=["plugins"])
 
@@ -101,7 +104,15 @@ async def list_plugins(
     server: OctopServer = Depends(get_server),
     _user: Any = Depends(current_user),
 ) -> list[dict[str, Any]]:
-    return _plugin_manager(server).list_installed()
+    assert server.services is not None
+    grants = await asyncio.get_running_loop().run_in_executor(
+        None, plugin_ui_grants, server.services.db, _user
+    )
+    return [
+        item
+        for item in _plugin_manager(server).list_installed()
+        if grants is None or item.get("id") in grants
+    ]
 
 
 @router.post("/reload", summary="Reload plugins from disk (admin)")
@@ -117,6 +128,7 @@ async def reload_plugins(
     mgr = _plugin_manager(server)
     loaded = mgr.load_installed(install_deps=True)
     if server.app_runtime is not None:
+        await server.refresh_plugin_channels()
         await server.app_runtime.agent_registry.reload_all()
     return {
         "status": "ok",
@@ -150,6 +162,7 @@ async def install_plugin(
         ) from exc
     if server.app_runtime is not None:
         mgr.load_installed(install_deps=False)
+        await server.refresh_plugin_channels()
         await server.app_runtime.agent_registry.reload_all()
     return {
         "id": loaded.manifest.id,
@@ -192,6 +205,7 @@ async def upload_plugin(
         ) from exc
     if server.app_runtime is not None:
         mgr.load_installed(install_deps=False)
+        await server.refresh_plugin_channels()
         await server.app_runtime.agent_registry.reload_all()
     return {
         "id": loaded.manifest.id,
@@ -207,7 +221,15 @@ async def list_market_plugins(
     _user: Any = Depends(current_user),
 ) -> list[dict[str, Any]]:
     """Return the in-tree marketplace catalog (future: remote index API)."""
-    return _plugin_manager(server).list_market()
+    assert server.services is not None
+    grants = await asyncio.get_running_loop().run_in_executor(
+        None, plugin_ui_grants, server.services.db, _user
+    )
+    return [
+        item
+        for item in _plugin_manager(server).list_market()
+        if grants is None or item.get("id") in grants
+    ]
 
 
 @router.post(
@@ -238,6 +260,7 @@ async def install_market_plugin(
         ) from exc
     # install_from_market already loads the plugin into the process registry.
     if server.app_runtime is not None:
+        await server.refresh_plugin_channels()
         await server.app_runtime.agent_registry.reload_all()
     return {
         "id": loaded.manifest.id,
@@ -259,6 +282,10 @@ async def get_market_plugin_ui_asset(
     _user: Any = Depends(current_user),
 ) -> Response:
     """Static files from the in-tree catalog (icons before install)."""
+    assert server.services is not None
+    await asyncio.get_running_loop().run_in_executor(
+        None, assert_plugin_ui_allowed, server.services.db, _user, plugin_id
+    )
     target = _plugin_manager(server).resolve_market_ui_file(plugin_id, file_path)
     suffix = target.suffix.lower()
     media_type = _UI_CONTENT_TYPES.get(suffix) or mimetypes.guess_type(target.name)[0]
@@ -289,6 +316,7 @@ async def patch_plugin(
     mgr = _plugin_manager(server)
     item = mgr.set_enabled(plugin_id, body.enabled)
     if server.app_runtime is not None:
+        await server.refresh_plugin_channels()
         await server.app_runtime.agent_registry.reload_all()
     return item
 
@@ -301,6 +329,7 @@ async def uninstall_plugin(
 ) -> dict[str, str]:
     _plugin_manager(server).uninstall(plugin_id)
     if server.app_runtime is not None:
+        await server.refresh_plugin_channels()
         await server.app_runtime.agent_registry.reload_all()
     return {"status": "ok", "id": plugin_id}
 
@@ -313,22 +342,37 @@ async def uninstall_plugin(
 async def get_plugin_ui_asset(
     plugin_id: str,
     file_path: str,
+    request: Request,
     server: OctopServer = Depends(get_server),
     _user: Any = Depends(current_user),
 ) -> Response:
     """Read-only static files from ``~/.octop/plugins/<id>/`` (typically ``ui/dist/``).
 
     Authenticated users only. Paths are traversal-checked in ``PluginManager``.
+    ``no-cache``: a reinstalled plugin keeps the same URLs, so the browser must
+    revalidate (a 304 when its ETag still matches) instead of reusing a stale copy.
     """
-    target = _plugin_manager(server).resolve_ui_file(plugin_id, file_path)
+    assert server.services is not None
+    await asyncio.get_running_loop().run_in_executor(
+        None, assert_plugin_ui_allowed, server.services.db, _user, plugin_id
+    )
+    # Accounts confined by ``api_scope`` (set in ``jwt_auth``) get the page files only.
+    ui_only = getattr(request.state, "octop_api_scope", None) is not None
+    target = _plugin_manager(server).resolve_ui_file(plugin_id, file_path, ui_only=ui_only)
     suffix = target.suffix.lower()
     media_type = _UI_CONTENT_TYPES.get(suffix) or mimetypes.guess_type(target.name)[0]
-    return FileResponse(
+    response = FileResponse(
         path=target,
         media_type=media_type or "application/octet-stream",
         filename=target.name,
         content_disposition_type="inline",
+        headers={"Cache-Control": "no-cache"},
+        stat_result=os.stat(target),
     )
+    sent = request.headers.get("if-none-match", "")
+    if response.headers["etag"] in [tag.strip().removeprefix("W/") for tag in sent.split(",")]:
+        return NotModifiedResponse(response.headers)
+    return response
 
 
 def _agent_row_and_config(
@@ -402,7 +446,7 @@ async def patch_agent_plugins(
     agent_id: str,
     body: AgentPluginsPatch,
     server: OctopServer = Depends(get_server),
-    user: Any = Depends(current_user),
+    user: Any = Depends(require_permission("agent_plugins")),
 ) -> AgentPluginsResponse:
     """Merge plugin switches, preserve tool settings, and reload only this agent."""
     _, cfg = _agent_row_and_config(server, agent_id, user)
@@ -483,7 +527,7 @@ async def patch_agent_plugin_tools(
     agent_id: str,
     body: AgentPluginToolsPatch,
     server: OctopServer = Depends(get_server),
-    user: Any = Depends(current_user),
+    user: Any = Depends(require_permission("tools")),
 ) -> dict[str, str]:
     """Persist per-agent plugin tool enable flags and hot-sync the denylist.
 

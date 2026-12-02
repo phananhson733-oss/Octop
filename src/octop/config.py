@@ -14,8 +14,12 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_UPLOAD_MB = 100
 MIN_MAX_UPLOAD_MB = 1
-MAX_MAX_UPLOAD_MB = 1024
+MAX_MAX_UPLOAD_MB = 4096
 DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES = 30
+# Turns one channel (e.g. all dashboard chats) runs at once; each worker holds a whole turn.
+DEFAULT_CHANNEL_WORKERS = 4
+# Days an uploaded audio/video chat attachment stays in ``inbound/``; 0 keeps them.
+DEFAULT_INBOUND_MEDIA_RETENTION_DAYS = 7
 
 _VALID_DRIVERS = frozenset({"sqlite", "postgresql"})
 
@@ -143,6 +147,11 @@ class OctopConfig:
     capabilities: CapabilitiesConfig = field(default_factory=CapabilitiesConfig)
     max_upload_mb: int = DEFAULT_MAX_UPLOAD_MB
     browser_idle_timeout_minutes: int = DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES
+    inbound_media_retention_days: int = DEFAULT_INBOUND_MEDIA_RETENTION_DAYS
+    # ``provider/model`` that answers while the ChatGPT login's Codex allowance is used up;
+    # empty keeps Codex agents failing with the provider's 429.
+    codex_fallback_model: str = ""
+    channel_workers: int = DEFAULT_CHANNEL_WORKERS
 
     @property
     def max_upload_bytes(self) -> int:
@@ -503,6 +512,14 @@ def load_config(path: Path) -> OctopConfig:
         merged["max_upload_mb"] = parse_max_upload_mb(
             merged.get("max_upload_mb", DEFAULT_MAX_UPLOAD_MB)
         )
+    if v := os.environ.get("OCTOP_CODEX_FALLBACK_MODEL"):
+        merged["codex_fallback_model"] = v.strip()
+    if v := os.environ.get("OCTOP_CHANNEL_WORKERS"):
+        merged["channel_workers"] = _coerce_int(
+            "OCTOP_CHANNEL_WORKERS",
+            v,
+            int(merged.get("channel_workers", DEFAULT_CHANNEL_WORKERS)),
+        )
     if v := os.environ.get("OCTOP_BROWSER_IDLE_TIMEOUT_MINUTES"):
         merged["browser_idle_timeout_minutes"] = _coerce_int(
             "OCTOP_BROWSER_IDLE_TIMEOUT_MINUTES",
@@ -511,6 +528,17 @@ def load_config(path: Path) -> OctopConfig:
                 merged.get(
                     "browser_idle_timeout_minutes",
                     DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES,
+                )
+            ),
+        )
+    if v := os.environ.get("OCTOP_INBOUND_MEDIA_RETENTION_DAYS"):
+        merged["inbound_media_retention_days"] = _coerce_int(
+            "OCTOP_INBOUND_MEDIA_RETENTION_DAYS",
+            v,
+            int(
+                merged.get(
+                    "inbound_media_retention_days",
+                    DEFAULT_INBOUND_MEDIA_RETENTION_DAYS,
                 )
             ),
         )
@@ -621,12 +649,23 @@ def load_config(path: Path) -> OctopConfig:
         backup=backup,
         capabilities=capabilities,
         max_upload_mb=int(merged.get("max_upload_mb", DEFAULT_MAX_UPLOAD_MB)),
+        codex_fallback_model=str(merged.get("codex_fallback_model") or "").strip(),
+        channel_workers=max(1, int(merged.get("channel_workers", DEFAULT_CHANNEL_WORKERS))),
         browser_idle_timeout_minutes=max(
             0,
             int(
                 merged.get(
                     "browser_idle_timeout_minutes",
                     DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES,
+                )
+            ),
+        ),
+        inbound_media_retention_days=max(
+            0,
+            int(
+                merged.get(
+                    "inbound_media_retention_days",
+                    DEFAULT_INBOUND_MEDIA_RETENTION_DAYS,
                 )
             ),
         ),

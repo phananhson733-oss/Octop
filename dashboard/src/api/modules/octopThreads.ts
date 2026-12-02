@@ -63,6 +63,10 @@ export interface OctopThread {
   artifacts?: Array<string | ThreadArtifact>;
   /** Structured refs with producer ``agent_id``. */
   artifact_refs?: ThreadArtifact[];
+  /** True while a turn is still streaming server-side for this thread. */
+  turn_active?: boolean;
+  /** True when this thread is paused on a HITL approval or question. */
+  awaiting_user?: boolean;
 }
 
 export interface OctopThreadHistory {
@@ -77,6 +81,7 @@ export interface OctopThreadHistory {
     error_code?: string;
     agent_id?: string;
     team_wrapup?: boolean;
+    decision?: unknown;
   }>;
   pinned?: boolean;
   model_ref?: string | null;
@@ -101,6 +106,12 @@ export interface OctopThreadHistory {
   artifacts?: Array<string | ThreadArtifact>;
   /** Structured refs with producer ``agent_id``. */
   artifact_refs?: ThreadArtifact[];
+}
+
+/** Result of deleting a thread when the client asks about compaction. */
+export interface ThreadDeleteResult {
+  compacted?: boolean;
+  scheduled?: boolean;
 }
 
 export interface OctopThreadPatch {
@@ -131,6 +142,8 @@ export interface ContextUsageBreakdown {
   max_tokens: number;
   used_tokens: number;
   segments: ContextUsageSegment[];
+  /** Tokens the decision filter kept out of the latest model request. */
+  decision_saved?: number;
 }
 
 export interface HistoryMigrationStatus {
@@ -146,6 +159,17 @@ export interface HistoryMigrationStatus {
 }
 
 export const CHAT_HISTORY_PAGE_SIZE = 25;
+
+/** Waits before each retry of a history page; the error banner shows after the last. */
+export const HISTORY_RETRY_DELAYS_MS = [1000, 2000, 4000];
+
+/** A dropped connection (fetch throws TypeError) or a gateway 502/503/504. */
+function isTransientHistoryError(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  return (
+    error instanceof Error && /^Request failed: 50[234]\b/.test(error.message)
+  );
+}
 
 export const octopThreadsApi = {
   list: (agentId: string, limit = 50) =>
@@ -170,20 +194,31 @@ export const octopThreadsApi = {
       { method: "POST" },
     ),
 
-  history: (
+  history: async (
     agentId: string,
     threadId: string,
     params: { limit?: number; offset?: number; cursor?: string | null } = {},
   ) => {
     const limit = params.limit ?? CHAT_HISTORY_PAGE_SIZE;
     const offset = params.offset ?? 0;
-    return request<OctopThreadHistory>(
-      `/agents/${encodeURIComponent(agentId)}/threads/${encodeURIComponent(
-        threadId,
-      )}/history?limit=${limit}&offset=${offset}${
-        params.cursor ? `&cursor=${encodeURIComponent(params.cursor)}` : ""
-      }`,
-    );
+    const path = `/agents/${encodeURIComponent(
+      agentId,
+    )}/threads/${encodeURIComponent(
+      threadId,
+    )}/history?limit=${limit}&offset=${offset}${
+      params.cursor ? `&cursor=${encodeURIComponent(params.cursor)}` : ""
+    }`;
+    // A flaky link (Cloudflare tunnel drops) would otherwise show the
+    // 历史记录加载失败 banner for one lost request; the read is safe to repeat.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await request<OctopThreadHistory>(path);
+      } catch (error) {
+        const delay = HISTORY_RETRY_DELAYS_MS[attempt];
+        if (delay === undefined || !isTransientHistoryError(error)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
   },
 
   contextUsage: (
@@ -238,11 +273,11 @@ export const octopThreadsApi = {
       { method: "PATCH", body: JSON.stringify(body) },
     ),
 
-  delete: (agentId: string, threadId: string) =>
-    request<void>(
+  delete: (agentId: string, threadId: string, compact: boolean) =>
+    request<ThreadDeleteResult>(
       `/agents/${encodeURIComponent(agentId)}/threads/${encodeURIComponent(
         threadId,
-      )}`,
+      )}?compact=${compact ? "true" : "false"}`,
       { method: "DELETE" },
     ),
 

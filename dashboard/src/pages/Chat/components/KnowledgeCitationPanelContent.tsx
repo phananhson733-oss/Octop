@@ -10,6 +10,7 @@ import { App, Tooltip } from "antd";
 import { ArrowDownToLine, ArrowUpToLine, ExternalLink } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
+import { usePathVisible } from "../../../hooks/usePathVisible";
 
 import {
   knowledgeBasesApi,
@@ -19,6 +20,7 @@ import DocumentPreviewCore from "../../../components/DocumentPreviewCore";
 import DocumentPreviewLoading from "../../../components/DocumentPreviewLoading";
 import Markdown from "../../../components/Markdown";
 import { apiErrorMessage, isNotFoundApiError } from "../../../utils/apiError";
+import { saveBlobAsFile } from "../../../utils/saveBlobAsFile";
 import { getDocKind, type DocKind } from "../../../utils/docKind";
 import { knowledgeCitationHref } from "../../../utils/knowledgeCitationDisplay";
 import {
@@ -71,6 +73,7 @@ export default function KnowledgeCitationPanelContent({
   const { t } = useTranslation();
   const { message } = App.useApp();
   const navigate = useNavigate();
+  const canOpenKnowledgeBases = usePathVisible()("/knowledge-bases");
   const textBodyRef = useRef<HTMLDivElement | null>(null);
 
   const [mode, setMode] = useState<PreviewMode>("text");
@@ -166,6 +169,7 @@ export default function KnowledgeCitationPanelContent({
     if (
       richKind &&
       richKind !== "ppt" &&
+      richKind !== "doc" &&
       isRichPreviewFilename(citation.filename)
     ) {
       setKind(richKind);
@@ -238,12 +242,7 @@ export default function KnowledgeCitationPanelContent({
         citation.docId,
         "attachment",
       );
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename || citation.filename || "download";
-      a.click();
-      URL.revokeObjectURL(url);
+      await saveBlobAsFile(blob, filename || citation.filename || "download");
     } catch (error) {
       if (isNotFoundApiError(error)) {
         setCanDownload(false);
@@ -290,21 +289,30 @@ export default function KnowledgeCitationPanelContent({
             </button>
           </Tooltip>
         ) : null}
-        <Tooltip title={t("chat.citationViewInKnowledgeBase")}>
-          <button
-            type="button"
-            className={chatStyles.fileModalIconBtn}
-            onClick={openInKnowledgeBase}
-            aria-label={t("chat.citationViewInKnowledgeBase")}
-          >
-            <ExternalLink size={16} strokeWidth={2} />
-          </button>
-        </Tooltip>
+        {canOpenKnowledgeBases ? (
+          <Tooltip title={t("chat.citationViewInKnowledgeBase")}>
+            <button
+              type="button"
+              className={chatStyles.fileModalIconBtn}
+              onClick={openInKnowledgeBase}
+              aria-label={t("chat.citationViewInKnowledgeBase")}
+            >
+              <ExternalLink size={16} strokeWidth={2} />
+            </button>
+          </Tooltip>
+        ) : null}
       </>
     );
     onActionsChange(actions);
     return () => onActionsChange(null);
-  }, [canDownload, downloadOriginal, onActionsChange, openInKnowledgeBase, t]);
+  }, [
+    canDownload,
+    canOpenKnowledgeBases,
+    downloadOriginal,
+    onActionsChange,
+    openInKnowledgeBase,
+    t,
+  ]);
 
   if (loadFailed) {
     return (

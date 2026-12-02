@@ -1,6 +1,6 @@
 import { Layout } from "antd";
 import { lazy, Suspense, useEffect, useState, useCallback } from "react";
-import { Routes, Route, useLocation } from "react-router-dom";
+import { Navigate, Routes, Route, useLocation } from "react-router-dom";
 import Sidebar from "../Sidebar";
 import Header from "../Header";
 import RailEdgeControl from "../../components/RailEdgeControl";
@@ -12,6 +12,7 @@ import { PwaAutoPrompt } from "../../components/PwaInstallPrompt";
 import {
   routeConfigs,
   resolveSelectedKey,
+  routeNavKey,
   FULLSCREEN_PATHS,
   MOBILE_FULLSCREEN_PATHS,
   SELF_HEADER_PATHS,
@@ -23,7 +24,17 @@ import { useKeyboardOffset } from "../../hooks/useKeyboardOffset";
 import { useChatSidebarOpen } from "../../pages/Chat/hooks/useChatSidebarState";
 import { EXPAND_CHAT_RAIL_EVENT } from "../../pages/Chat/components/ChatSidebarPanel";
 import RequirePermission from "../../components/RequirePermission";
-import { routeNeedsPermission } from "../../utils/permissions";
+import WorkbenchGate from "../../pages/Control/Workbench/WorkbenchGate";
+import {
+  useInstalledPluginUis,
+  usePluginUisSettled,
+  useWorkbenchPages,
+  workbenchAccess,
+} from "../../plugins/workbenchPages";
+import ForbiddenPage from "../../components/ForbiddenPage";
+import { homePath } from "../../routes/navKey";
+import { navKeyVisible, routeNeedsPermission } from "../../utils/permissions";
+import { useCurrentUser } from "../../hooks/useCurrentUser";
 import { useLayoutMode } from "../../context/LayoutModeContext";
 import { useDashboardPushToast } from "../../hooks/useDashboardPushToast";
 
@@ -66,7 +77,17 @@ export default function MainLayout() {
     FULLSCREEN_PATHS.has(currentPath) ||
     [...FULLSCREEN_PATHS].some((p) => currentPath.startsWith(p + "/")) ||
     (isMobile && MOBILE_FULLSCREEN_PATHS.has(currentPath));
-  const onWorkbench = isWorkbenchPath(currentPath);
+  const user = useCurrentUser();
+  useInstalledPluginUis(user !== null);
+  const workbenchSlugs = useWorkbenchPages().map((page) => page.slug);
+  const workbench = workbenchAccess(
+    user,
+    "/workbench",
+    workbenchSlugs,
+    usePluginUisSettled(),
+  );
+  const onWorkbench =
+    isWorkbenchPath(currentPath) && navKeyVisible(user, "workbench");
 
   const [collapsed, setCollapsed] = useState(() => getSavedCollapsed());
   const [chatSidebarOpen, setChatSidebarOpen] = useChatSidebarOpen();
@@ -161,6 +182,27 @@ export default function MainLayout() {
           if (!rc.useWrapper && routeNeedsPermission(rc.path)) {
             el = <RequirePermission>{el}</RequirePermission>;
           }
+          // Checked per route, not per URL, so the router's own matching
+          // (case, trailing slash) cannot slip past it. A splat route serves
+          // more than one sidebar key, so the URL's key wins when it has one.
+          const navKey =
+            (rc.path.endsWith("/*") && selectedKey) || routeNavKey(rc.path);
+          if (navKey && !navKeyVisible(user, navKey)) {
+            // Login and most "back" links go to /chat; a role without chat
+            // lands on its first page instead. Wait for the plugin UIs only
+            // when whether the Workbench opens changes that page.
+            const home =
+              navKey === "chat" && homePath(user, workbench === "allow");
+            if (
+              navKey === "chat" &&
+              workbench === "pending" &&
+              homePath(user, true) !== homePath(user, false)
+            ) {
+              el = <PageLoading />;
+            } else {
+              el = home ? <Navigate to={home} replace /> : <ForbiddenPage />;
+            }
+          }
           return <Route key={rc.path} path={rc.path} element={el} />;
         })}
       </Routes>
@@ -229,6 +271,11 @@ export default function MainLayout() {
                 expanded={!collapsed}
                 onToggle={handleNavRailToggle}
                 side="end"
+                placement={
+                  isChatRoute && !isMinimalLayout && !chatSidebarOpen
+                    ? "before"
+                    : "center"
+                }
               />
             )}
           </div>
@@ -311,11 +358,11 @@ export default function MainLayout() {
                       flexDirection: "column",
                     }}
                   >
-                    <RequirePermission>
+                    <WorkbenchGate>
                       <Suspense fallback={<PageLoading />}>
                         <WorkbenchPage isVisible={onWorkbench} />
                       </Suspense>
-                    </RequirePermission>
+                    </WorkbenchGate>
                   </div>
                 )}
 

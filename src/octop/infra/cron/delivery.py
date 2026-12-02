@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +20,7 @@ from octop.infra.history.projection import TurnHistoryTracker, message_inputs
 from octop.infra.knowledge.default_open import stamp_turn_knowledge_config
 from octop.infra.utils.llm_text import strip_thinking
 from octop.infra.utils.locale import resolve_user_locale
+from octop.infra.utils.turn_failure import log_failed_tool_results
 from octop.infra.utils.ulid import new_ulid
 
 if TYPE_CHECKING:
@@ -28,6 +31,9 @@ if TYPE_CHECKING:
     from octop.infra.gateway.gateway import Gateway
 
 logger = logging.getLogger(__name__)
+
+# Seconds between live history writes of one turn (see ``CronDeliveryCommand.live_history``).
+_LIVE_HISTORY_INTERVAL = 2.0
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,13 @@ class CronDeliveryCommand:
     task_type: CronTaskType
     model: str | None
     mcp_servers: tuple[str, ...]
+    title: str | None = None
+    # Write the turn's finished messages to the thread as they come, not only at the end.
+    live_history: bool = False
+
+
+class InteractionRequired(RuntimeError):
+    """The agent turn stopped to wait for the user (approval or a question)."""
 
 
 class CronDeliveryService:
@@ -64,8 +77,12 @@ class CronDeliveryService:
         """Retarget projection and locale lookups after a control-plane swap."""
         self._repos = repos
 
-    async def deliver(self, command: CronDeliveryCommand) -> None:
-        """Run one delivery under the target channel session lock."""
+    async def deliver(self, command: CronDeliveryCommand) -> str | None:
+        """Run one delivery under the target channel session lock.
+
+        Returns the visible reply of an ``agent`` task (``None`` for ``text``).
+        """
+        outbound: list[str] = []
 
         async def _locked() -> None:
             if command.fresh_thread:
@@ -78,13 +95,14 @@ class CronDeliveryService:
             if command.task_type == "text":
                 await self._deliver_text(command, session)
             else:
-                await self._deliver_agent(command, session)
+                outbound.append(await self._deliver_agent(command, session))
 
         await self._gateway.run_in_session(
             command.agent_id,
             command.session_key,
             _locked,
         )
+        return outbound[0] if outbound else None
 
     async def _deliver_text(
         self,
@@ -122,6 +140,7 @@ class CronDeliveryService:
             projected = message_inputs(appended, dedupe_missing_ids=True)
 
         self._project_best_effort(session.thread_id, projected)
+        self._remember_thread_title(session, command)
         await self._gateway.push_session_text(
             session,
             command.prompt,
@@ -133,12 +152,16 @@ class CronDeliveryService:
         self,
         command: CronDeliveryCommand,
         session: SessionRow,
-    ) -> None:
+    ) -> str:
         request = await self._build_agent_request(command, session)
         tracker = TurnHistoryTracker.from_request(request)
         usage = UsageTracker()
         parts: list[str] = []
         interaction_required = False
+        written: set[str] = set()
+        last_written = 0.0
+        saw_tool_call = False
+        emitted_tool_error_ids: set[str] = set()
         try:
             from octop.infra.connectors.gateway.adapters.agently_cli import write_scope
 
@@ -146,12 +169,30 @@ class CronDeliveryService:
                 async for chunk in self._agent_manager.stream(command.agent_id, request):
                     tracker.observe(chunk)
                     usage.observe(chunk)
-                    if chunk.get("type") in ("token", "delta"):
+                    kind = chunk.get("type")
+                    if kind == "tool_call_chunk":
+                        saw_tool_call = True
+                    elif kind == "tool_result":
+                        log_failed_tool_results(
+                            chunk,
+                            agent_id=command.agent_id,
+                            thread_id=session.thread_id,
+                            seen=emitted_tool_error_ids,
+                            live=saw_tool_call,
+                        )
+                    if kind in ("token", "delta"):
                         parts.append(str(chunk.get("content") or chunk.get("text") or ""))
-                    elif chunk.get("type") == "hitl_required":
+                    elif kind == "hitl_required":
                         interaction_required = True
+                    elif (
+                        command.live_history
+                        and chunk.get("type") in ("state_snapshot", "state_update")
+                        and time.monotonic() - last_written >= _LIVE_HISTORY_INTERVAL
+                    ):
+                        last_written = time.monotonic()
+                        await self._project_finished(session.thread_id, tracker, written)
             if interaction_required:
-                raise RuntimeError("cron agent run requires user interaction")
+                raise InteractionRequired("cron agent run requires user interaction")
             outbound = strip_thinking("".join(parts)).strip()
             if not outbound:
                 raise RuntimeError("cron agent run produced no visible response")
@@ -159,6 +200,7 @@ class CronDeliveryService:
             # ``fresh_thread`` already put an empty thread on the session, so a run
             # that raised before this left a conversation with no rows at all.
             self._project_best_effort(session.thread_id, tracker.inputs)
+            self._remember_thread_title(session, command)
         if usage.usage is not None:
             record_turn_usage(
                 self._repos.usage_repo,
@@ -171,9 +213,10 @@ class CronDeliveryService:
         await self._gateway.push_session_text(
             session,
             outbound,
-            title_source=command.prompt,
+            title_source=command.title or command.prompt,
         )
         await self._notify_best_effort(session, command.agent_id, outbound)
+        return outbound
 
     async def _build_agent_request(
         self,
@@ -268,6 +311,49 @@ class CronDeliveryService:
             locale=locale,
         )
 
+    async def _project_finished(
+        self,
+        thread_id: str,
+        tracker: TurnHistoryTracker,
+        written: set[str],
+    ) -> None:
+        """Write the turn's state messages that are new since the last call.
+
+        Only messages with an id: the repo skips those it already holds, so the full write at
+        the end of the turn does not repeat them. The streamed text has no id until the turn
+        ends and waits for that write. Off the event loop: it runs every few seconds for the
+        whole turn and may wait for a database connection.
+        """
+        fresh = [
+            item
+            for item in tracker.inputs
+            if item.message_id is not None and item.message_id not in written
+        ]
+        if not fresh:
+            return
+        await asyncio.to_thread(self._project_best_effort, thread_id, fresh)
+        written.update(item.message_id for item in fresh if item.message_id is not None)
+
+    def _remember_thread_title(self, session: SessionRow, command: CronDeliveryCommand) -> None:
+        """Name the conversation when the scheduled run writes it.
+
+        Push only titles dashboard/CLI sessions, and only after the channel
+        accepts the text. A failed push, an IM target, or an agent run that
+        died after projecting history left ``threads.title`` null until the
+        user sent the next message.
+        """
+        title = (command.cron_name or "").strip() or (command.prompt or "").strip()
+        if not title:
+            return
+        try:
+            self._gateway.thread_registry.set_title_if_null(session.thread_id, title)
+        except Exception:
+            logger.warning(
+                "failed to title cron thread=%s",
+                session.thread_id,
+                exc_info=True,
+            )
+
     def _project_best_effort(
         self,
         thread_id: str,
@@ -321,5 +407,6 @@ def command_from_row(row: Any) -> CronDeliveryCommand:
 __all__ = [
     "CronDeliveryCommand",
     "CronDeliveryService",
+    "InteractionRequired",
     "command_from_row",
 ]

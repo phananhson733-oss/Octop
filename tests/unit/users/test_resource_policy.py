@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -15,11 +17,15 @@ from octop.infra.db.repos.users import UserRepo
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.users.resource_policy import (
     POLICY_MAX_AGENTS,
+    POLICY_MONTHLY_BUDGET_USD,
     POLICY_TOKEN_QUOTA,
     POLICY_WORKSPACE_ROOT_DIR,
     assert_agent_quota_available,
     assert_backend_within_user_root,
+    assert_monthly_budget_available,
     assert_token_quota_available,
+    create_expert_within_quota,
+    month_start_ts,
     normalize_workspace_root_dir,
     public_policy_fields,
 )
@@ -115,6 +121,30 @@ def test_assert_token_quota_available(db: SqlitePool) -> None:
     assert_token_quota_available(policies, usage, uid)
 
 
+def test_token_quota_counts_only_this_month(db: SqlitePool) -> None:
+    users = UserRepo(db)
+    policies = UserPolicyRepo(db)
+    usage = UsageRepo(db)
+    uid = users.create(username="bob", password_hash="h", role="user")
+    AgentRepo(db).create(agent_id="b1", user_id=uid, name="b")
+    policies.set(uid, POLICY_TOKEN_QUOTA, "10")
+    start = month_start_ts("Asia/Shanghai")
+    usage.record(agent_id="b1", user_id=uid, input_tokens=50, output_tokens=0, ts=start - 1)
+    assert_token_quota_available(policies, usage, uid, timezone="Asia/Shanghai")
+    usage.record(agent_id="b1", user_id=uid, input_tokens=10, output_tokens=0, ts=start)
+    with pytest.raises(OctopError) as exc:
+        assert_token_quota_available(policies, usage, uid, timezone="Asia/Shanghai")
+    assert exc.value.details["used"] == 10
+
+
+def test_month_start_ts_uses_the_timezone() -> None:
+    # 2026-11-30 20:00 UTC is already 2026-12-01 04:00 in Shanghai.
+    now = 1_796_068_800
+    assert month_start_ts("UTC", now) == 1_793_491_200  # 2026-11-01 00:00 UTC
+    assert month_start_ts("Asia/Shanghai", now) == 1_796_054_400  # 2026-12-01 00:00 +08
+    assert month_start_ts("Not/AZone", now) == month_start_ts("UTC", now)
+
+
 def test_assert_agent_quota_available(db: SqlitePool) -> None:
     users = UserRepo(db)
     policies = UserPolicyRepo(db)
@@ -139,6 +169,38 @@ def test_assert_agent_quota_available(db: SqlitePool) -> None:
     assert_agent_quota_available(policies, agents, uid)
 
 
+def test_create_expert_within_quota(db: SqlitePool) -> None:
+    users = UserRepo(db)
+    policies = UserPolicyRepo(db)
+    agents = AgentRepo(db)
+    repos = SimpleNamespace(db=db, user_repo=users, user_policy_repo=policies, agent_repo=agents)
+    uid = users.create(username="alice", password_hash="h", role="user")
+
+    def insert(agent_id: str) -> Any:
+        return lambda conn: agents.create(agent_id=agent_id, user_id=uid, name=agent_id, conn=conn)
+
+    create_expert_within_quota(repos, uid, insert("a1"))
+
+    policies.set(uid, POLICY_MAX_AGENTS, "1")
+    with pytest.raises(OctopError) as exc:
+        create_expert_within_quota(repos, uid, insert("a2"))
+    assert exc.value.code is ErrorCode.AGENT_QUOTA_EXCEEDED
+    assert exc.value.details == {"used": 1, "quota": 1}
+    assert agents.get("a2") is None
+
+    # Teams do not count toward the expert quota.
+    agents.create(agent_id="t1", user_id=uid, name="team", kind="team")
+    with pytest.raises(OctopError) as exc2:
+        create_expert_within_quota(repos, uid, insert("a2"))
+    assert exc2.value.details["used"] == 1
+
+    # An assignment's explicit increase applies before its new limit is committed.
+    create_expert_within_quota(repos, uid, insert("a2"), assignment_limit=2)
+    policies.set(uid, POLICY_MAX_AGENTS, "3")
+    create_expert_within_quota(repos, uid, insert("a3"))
+    assert agents.count_by_user(uid, kind="expert") == 3
+
+
 def test_user_policy_repo_named_rows(db: SqlitePool, tmp_path: Path) -> None:
     users = UserRepo(db)
     policies = UserPolicyRepo(db)
@@ -157,6 +219,7 @@ def test_user_policy_repo_named_rows(db: SqlitePool, tmp_path: Path) -> None:
     assert public_policy_fields(policies.list_for_user(uid)) == {
         "workspace_root_dir": str(jail),
         "token_quota": 42,
+        "monthly_budget_usd": None,
         "max_agents": None,
     }
     root = policies.get(uid, POLICY_WORKSPACE_ROOT_DIR)
@@ -297,3 +360,57 @@ def test_migration_rebuilds_legacy_kv_table(tmp_path: Path) -> None:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_policies)")}
     assert "key" not in cols
     assert "policy_id" in cols
+
+
+def test_monthly_budget_prices_this_months_usage(db: SqlitePool) -> None:
+    users = UserRepo(db)
+    policies = UserPolicyRepo(db)
+    usage = UsageRepo(db)
+    uid = users.create(username="carol", password_hash="h", role="user")
+    AgentRepo(db).create(agent_id="c1", user_id=uid, name="c")
+    prices = {"luna": (0.12, 0.60)}
+
+    def check() -> None:
+        assert_monthly_budget_available(
+            policies, usage, uid, prices=lambda: prices, timezone="Asia/Shanghai"
+        )
+
+    check()  # no budget set
+    policies.set(uid, POLICY_MONTHLY_BUDGET_USD, "1")
+    start = month_start_ts("Asia/Shanghai")
+    # Last month and an unpriced model do not count.
+    usage.record(
+        agent_id="c1",
+        user_id=uid,
+        input_tokens=50_000_000,
+        output_tokens=0,
+        model="luna",
+        ts=start - 1,
+    )
+    usage.record(
+        agent_id="c1",
+        user_id=uid,
+        input_tokens=50_000_000,
+        output_tokens=0,
+        model="codex",
+        ts=start,
+    )
+    # 0.12 * 5 + 0.60 * 0.5 = 0.90 USD
+    usage.record(
+        agent_id="c1",
+        user_id=uid,
+        input_tokens=5_000_000,
+        output_tokens=500_000,
+        model="luna",
+        ts=start,
+    )
+    check()
+    # +0.12 = 1.02 USD
+    usage.record(
+        agent_id="c1", user_id=uid, input_tokens=1_000_000, output_tokens=0, model="luna", ts=start
+    )
+    with pytest.raises(OctopError) as exc:
+        check()
+    assert exc.value.code is ErrorCode.MONTHLY_BUDGET_EXCEEDED
+    assert exc.value.details == {"used": "1.02", "quota": "1.00"}
+    assert public_policy_fields({POLICY_MONTHLY_BUDGET_USD: "20"})["monthly_budget_usd"] == 20.0

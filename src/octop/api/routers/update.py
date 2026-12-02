@@ -9,7 +9,7 @@ import sys
 import time
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, Query, Request
 from pydantic import BaseModel, Field
 
 from octop.api.deps import current_user, get_server, require_permission
@@ -33,6 +33,7 @@ from octop.infra.setup.self_update import (
     is_prerelease,
     parse_changelog_for_version,
     run_upgrade,
+    validate_upgrade_target,
 )
 from octop.infra.setup.service import (
     ServiceRuntime,
@@ -41,6 +42,7 @@ from octop.infra.setup.service import (
     is_service_installed,
     restart_service,
 )
+from octop.infra.utils.locale import DEFAULT_LOCALE, resolve_locale, resolve_request_locale
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,13 @@ router = APIRouter(prefix="/update", tags=["update"])
 
 _STABLE_ONLY_KEY = "update.stable_only"
 _CACHE_INTERNAL = frozenset({"latest_any", "latest_stable", "description"})
+
+# This fork ships its own changes; a PyPI upgrade would overwrite them with upstream
+# Octop. Ship new versions by rebuilding the image instead.
+SELF_UPDATE_DISABLED = True
+_SELF_UPDATE_DISABLED_MESSAGE = (
+    "self-update is disabled for this custom build; redeploy the image to upgrade"
+)
 
 
 class UpdateSettingsBody(BaseModel):
@@ -57,7 +66,8 @@ class UpdateSettingsBody(BaseModel):
 class UpgradeBody(BaseModel):
     version: str | None = Field(
         default=None,
-        description="Pin this release. Defaults to the channel latest (stable when stable_only).",
+        description="Pin a newer release. Same/older versions are rejected before installation. "
+        "Defaults to the channel latest (stable when stable_only).",
     )
 
 
@@ -100,7 +110,7 @@ def _present_status(
     latest_any = cached.get("latest_any") or cached.get("latest_version")
     latest_stable = cached.get("latest_stable")
     latest = _channel_latest(latest_any, latest_stable, include_prerelease=include_prerelease)
-    has_update = bool(latest and is_newer(latest, current))
+    has_update = bool(latest and is_newer(latest, current)) and not SELF_UPDATE_DISABLED
     description = cached.get("description")
     notes = parse_changelog_for_version(description, latest) if has_update and latest else None
     return {
@@ -111,6 +121,7 @@ def _present_status(
         "description": description,
         "has_update": has_update,
         "is_editable": get_editable_path() is not None,
+        "self_update_disabled": SELF_UPDATE_DISABLED,
         "service_mode": detect_service_mode(),
         "desktop": _is_desktop_process(),
         "error": cached.get("error"),
@@ -193,7 +204,7 @@ async def update_status(
     stable_only = _read_stable_only(server)
     cached = get_cached_status()
     if cached is not None:
-        return _auto_status(cached, stable_only=stable_only)
+        return await asyncio.to_thread(_auto_status, cached, stable_only=stable_only)
     return await asyncio.to_thread(
         _build_status,
         stable_only=stable_only,
@@ -243,8 +254,11 @@ async def update_settings(
             stable_only=body.stable_only,
             include_prerelease=not body.stable_only,
         )
-    remapped = _present_status(
-        cached, stable_only=body.stable_only, include_prerelease=not body.stable_only
+    remapped = await asyncio.to_thread(
+        _present_status,
+        cached,
+        stable_only=body.stable_only,
+        include_prerelease=not body.stable_only,
     )
     cache_status(remapped)
     return _public_status(remapped)
@@ -255,6 +269,7 @@ async def _upgrade_worker(
     *,
     allow_prerelease: bool = False,
     version: str | None = None,
+    locale: str = DEFAULT_LOCALE,
 ) -> None:
     await update_task(task_id, stage="downloading", percent=20)
     upgrade_task = asyncio.create_task(
@@ -263,6 +278,7 @@ async def _upgrade_worker(
             verbose=False,
             allow_prerelease=allow_prerelease,
             version=version,
+            locale=locale,
         )
     )
     percent = 20
@@ -313,12 +329,15 @@ async def _upgrade_worker(
     )
 
 
-@router.post("/upgrade")
+@router.post("/upgrade", summary="Upgrade GGwork")
 async def trigger_upgrade(
+    request: Request,
     body: UpgradeBody = Body(default_factory=UpgradeBody),
     server: Any = Depends(get_server),
     _: Any = Depends(require_permission("update")),
 ) -> dict[str, Any]:
+    if SELF_UPDATE_DISABLED:
+        raise OctopError(ErrorCode.FORBIDDEN, _SELF_UPDATE_DISABLED_MESSAGE)
     if get_editable_path() is not None:
         raise OctopError(
             ErrorCode.FORBIDDEN,
@@ -333,10 +352,19 @@ async def trigger_upgrade(
         latest_stable=info.latest_stable if info else None,
         stable_only=stable_only,
     )
+    validate_upgrade_target(target, await asyncio.to_thread(get_local_version))
     allow_prerelease = bool(target and is_prerelease(target))
     task = await create_task()
     asyncio.create_task(
-        _upgrade_worker(task.task_id, allow_prerelease=allow_prerelease, version=target)
+        _upgrade_worker(
+            task.task_id,
+            allow_prerelease=allow_prerelease,
+            version=target,
+            locale=resolve_locale(
+                user_locale=getattr(_, "locale", None),
+                explicit=resolve_request_locale(request),
+            ),
+        )
     )
     return {"task_id": task.task_id, "status": "started"}
 

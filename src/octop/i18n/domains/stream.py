@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from langchain_core.exceptions import ModelAuthenticationError, ModelPermissionDeniedError
+
 from octop.i18n.loader import lookup, tr
 from octop.infra.utils.locale import Locale
 
@@ -23,11 +25,13 @@ TIMEOUT_NETWORK = f"{_PREFIX}stream_errors.timeout_network"
 PROVIDER_UNAVAILABLE = f"{_PREFIX}stream_errors.provider_unavailable"
 MODEL_CALL_FAILED = f"{_PREFIX}stream_errors.model_call_failed"
 PATH_OUTSIDE_ROOT = f"{_PREFIX}stream_errors.path_outside_root"
+INVALID_REQUEST = f"{_PREFIX}stream_errors.invalid_request"
 
 __all__ = [
     "AUTH",
     "CONTEXT_LENGTH",
     "INSUFFICIENT_BALANCE",
+    "INVALID_REQUEST",
     "MODEL_CALL_FAILED",
     "MODEL_RETRY_FAILURE_MARK",
     "PATH_OUTSIDE_ROOT",
@@ -53,6 +57,26 @@ _RETRY_WRAPPER_RE = re.compile(
     r"(?is)^model call failed after \d+ attempts? with\s+",
 )
 _TECHNICAL_DETAIL_RE = re.compile(r"(?is)technical detail:\s*(.+)$")
+
+# A gateway or bot check can answer with a whole web page instead of an API error; one
+# such page echoed a request with two screenshots (2.4 MB). The failure prompt is kept in
+# the conversation, so every later turn of that thread overflowed the context window.
+_DETAIL_LIMIT = 2000
+_HTML_START_RE = re.compile(r"(?i)<\s*(?:!doctype\s+html|html)\b")
+_HTML_TITLE_RE = re.compile(r"(?is)<title[^>]*>(.*?)</title>")
+
+
+def _compact_detail(detail: str) -> str:
+    """Replace a web page with a one-line note and cap the rest at ``_DETAIL_LIMIT``."""
+    page = _HTML_START_RE.search(detail)
+    if page:
+        title = _HTML_TITLE_RE.search(detail, page.start())
+        named = f" titled {' '.join(title.group(1).split())!r}" if title else ""
+        note = f"an HTML page{named} ({len(detail) - page.start()} characters) instead of an API response"
+        detail = f"{detail[: page.start()].rstrip()} {note}".strip()
+    if len(detail) > _DETAIL_LIMIT:
+        detail = f"{detail[:_DETAIL_LIMIT]}… ({len(detail)} characters in all)"
+    return detail
 
 
 def _normalize_message(message: str) -> str:
@@ -146,6 +170,14 @@ def classify_stream_error_message(message: str) -> str | None:
         return AUTH
 
     if (
+        "error code: 422" in lower
+        or "http 422" in lower
+        or "check open ai req parameter" in lower
+        or "input validation error" in lower
+    ):
+        return INVALID_REQUEST
+
+    if (
         "context_length_exceeded" in lower
         or "maximum context length" in lower
         or "prompt is too long" in lower
@@ -234,6 +266,17 @@ def format_stream_error(exc: BaseException | str, locale: str | Locale = "en") -
     Tool / path failures (e.g. ``send_file_to_user`` missing file) pass through so
     the UI does not mislabel them as a model-call outage.
     """
+    current = exc if isinstance(exc, BaseException) else None
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (ModelAuthenticationError, ModelPermissionDeniedError)) or getattr(
+            current, "status_code", None
+        ) in (401, 403):
+            return tr(AUTH.removeprefix(_PREFIX), locale)
+        current = current.__cause__ or (
+            None if current.__suppress_context__ else current.__context__
+        )
     message = exception_display_message(exc)
     inner = unwrap_model_retry_message(message)
     classified = classify_stream_error_message(inner)
@@ -242,18 +285,21 @@ def format_stream_error(exc: BaseException | str, locale: str | Locale = "en") -
     if _looks_like_send_file_tool_error(message) or _looks_like_send_file_tool_error(inner):
         return message if _looks_like_send_file_tool_error(message) else inner
     if inner:
-        return _format_template("stream_errors.model_call_failed_detail", locale, detail=inner)
+        return _format_template(
+            "stream_errors.model_call_failed_detail", locale, detail=_compact_detail(inner)
+        )
     return tr(MODEL_CALL_FAILED.removeprefix(_PREFIX), locale)
 
 
 def model_retry_failure_prompt(exc: Exception, locale: str | Locale = "en") -> str:
     """Return a model-visible recovery prompt after retries are exhausted.
 
-    Used as ``ModelRetryMiddleware.on_failure`` so the agent continues with a
-    specific cause instead of raising a generic retry-exhausted exception.
+    Retained for explicit legacy recovery-prompt callers. Active agents use
+    ``on_failure="error"`` and display failures outside model messages.
     """
-    detail = unwrap_model_retry_message(exception_display_message(exc))
-    classified = classify_stream_error_message(detail)
+    raw = unwrap_model_retry_message(exception_display_message(exc))
+    classified = classify_stream_error_message(raw)
+    detail = _compact_detail(raw)
     if classified is not None:
         guidance = tr(classified.removeprefix(_PREFIX), locale)
     else:

@@ -25,6 +25,13 @@ export interface ProviderModel {
   /** Embedding-only: excluded from chat picker and auto-route. */
   embedding?: boolean;
   task?: string;
+  /** "responses" calls the model through the Responses API. Not in the form. */
+  api_mode?: string;
+  /** false: only chats and experts that name this model use it. Not in the form. */
+  auto_route?: boolean;
+  /** USD per million input / output tokens, used by monthly spending limits. Not in the form. */
+  input_cost_per_mtok?: number;
+  output_cost_per_mtok?: number;
 }
 
 export function isEmbeddingModel(
@@ -71,6 +78,8 @@ export interface ProviderRow {
   models: ProviderModel[];
   note: string | null;
   enabled: boolean;
+  /** Resolved: custom defaults off, bundled presets default on. */
+  stream_usage?: boolean;
 }
 
 export interface UseProvidersResult {

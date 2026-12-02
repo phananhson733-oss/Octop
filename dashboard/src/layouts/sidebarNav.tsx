@@ -21,13 +21,29 @@ import {
   PanelsTopLeft,
 } from "lucide-react";
 import type { OctopUser } from "../api/modules/auth";
-import { navAllowed, userCan } from "../utils/permissions";
+import { navAllowed, navKeyVisible, userCan } from "../utils/permissions";
 
 export const EXPANDED_WIDTH = 220;
 export const COLLAPSED_WIDTH = 56;
 
 const iconSize = 16;
 const iconStroke = 1.8;
+
+const PERSONALIZATION_NAV_TABS = [
+  { key: "skills", path: "/personalization/skills" },
+  { key: "subagents", path: "/personalization/subagents" },
+  { key: "tools", path: "/personalization/tools" },
+  { key: "agent_plugins", path: "/personalization/plugins" },
+  { key: "mbti", path: "/personalization/mbti" },
+  { key: "memory", path: "/personalization/memory" },
+] as const;
+
+function personalizationNavPath(user: OctopUser | null): string {
+  for (const tab of PERSONALIZATION_NAV_TABS) {
+    if (userCan(user, tab.key)) return tab.path;
+  }
+  return PERSONALIZATION_NAV_TABS[0].path;
+}
 
 export interface NavItem {
   key: string;
@@ -133,47 +149,55 @@ export function isGroupedNavKey(key: string): boolean {
 
 export function buildNavSections(
   user: OctopUser | null,
-  opts?: { mobileEnabled?: boolean },
+  opts?: {
+    mobileEnabled?: boolean;
+    /** A plugin added a Workbench page: every account that may see the entry gets it. */
+    workbenchPluginPages?: boolean;
+  },
 ): NavSection[] {
-  const sections: NavSection[] = [
+  const topItems: NavItem[] = [
     {
-      items: [
-        {
-          key: "chat",
-          path: "/chat",
-          icon: <MessageSquareText size={iconSize} strokeWidth={iconStroke} />,
-          labelKey: "nav.chat",
-        },
-        {
-          key: "experts",
-          path: "/experts",
-          icon: <GraduationCap size={iconSize} strokeWidth={iconStroke} />,
-          labelKey: "nav.experts",
-        },
-        {
-          key: "tasks",
-          path: "/tasks",
-          icon: <Timer size={iconSize} strokeWidth={iconStroke} />,
-          labelKey: "nav.tasks",
-        },
-        {
-          key: "token-usage",
-          path: "/token-usage",
-          icon: <Activity size={iconSize} strokeWidth={iconStroke} />,
-          labelKey: "nav.tokenUsage",
-        },
-      ],
+      key: "chat",
+      path: "/chat",
+      icon: <MessageSquareText size={iconSize} strokeWidth={iconStroke} />,
+      labelKey: "nav.chat",
     },
   ];
+  if (navAllowed(user, "experts")) {
+    topItems.push({
+      key: "experts",
+      path: "/experts",
+      icon: <GraduationCap size={iconSize} strokeWidth={iconStroke} />,
+      labelKey: "nav.experts",
+    });
+  }
+  if (navAllowed(user, "tasks")) {
+    topItems.push({
+      key: "tasks",
+      path: "/tasks",
+      icon: <Timer size={iconSize} strokeWidth={iconStroke} />,
+      labelKey: "nav.tasks",
+    });
+  }
+  if (navAllowed(user, "token-usage")) {
+    topItems.push({
+      key: "token-usage",
+      path: "/token-usage",
+      icon: <Activity size={iconSize} strokeWidth={iconStroke} />,
+      labelKey: "nav.tokenUsage",
+    });
+  }
+  const sections: NavSection[] = [{ items: topItems }];
 
-  const settingsItems: NavItem[] = [
-    {
+  const settingsItems: NavItem[] = [];
+  if (navAllowed(user, "personalization")) {
+    settingsItems.push({
       key: "personalization",
-      path: "/personalization/skills",
+      path: personalizationNavPath(user),
       icon: <Sparkles size={iconSize} strokeWidth={iconStroke} />,
       labelKey: "nav.personalization",
-    },
-  ];
+    });
+  }
   if (navAllowed(user, "channels")) {
     settingsItems.push({
       key: "channels",
@@ -206,7 +230,7 @@ export function buildNavSections(
       labelKey: "nav.knowledgeBases",
     });
   }
-  // User-scoped remote Octop links — always available (like personalization).
+  // User-scoped remote Octop links stay available without a module permission.
   settingsItems.push({
     key: "bridge",
     path: "/bridge",
@@ -223,7 +247,10 @@ export function buildNavSections(
   }
 
   const controlItems: NavItem[] = [];
-  if (navAllowed(user, "workbench")) {
+  if (
+    navAllowed(user, "workbench") ||
+    (opts?.workbenchPluginPages && navKeyVisible(user, "workbench"))
+  ) {
     controlItems.push({
       key: "workbench",
       path: "/workbench",
@@ -312,5 +339,11 @@ export function buildNavSections(
   if (adminItems.length > 0) {
     sections.push({ id: "admin", groupKey: "nav.admin", items: adminItems });
   }
-  return sections;
+  if (!user?.visible_nav) return sections;
+  return sections
+    .map((section) => ({
+      ...section,
+      items: section.items.filter((item) => navKeyVisible(user, item.key)),
+    }))
+    .filter((section) => section.items.length > 0);
 }

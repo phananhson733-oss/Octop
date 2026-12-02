@@ -1,13 +1,7 @@
-import { useLayoutEffect, useState } from "react";
 import { Image } from "antd";
 import { useTranslation } from "react-i18next";
-import { requestBlob, getAuthToken } from "../../../api/request";
-import { getApiUrl } from "../../../api/config";
 import { useAuthImageSrc } from "../../../hooks/useAuthImageSrc";
-import {
-  needsAuthBlobFetch,
-  type ToolMediaItem,
-} from "../../../utils/toolMediaBlocks";
+import type { ToolMediaItem } from "../../../utils/toolMediaBlocks";
 import { MessageFileCard } from "./MessageFileCard";
 import styles from "../index.module.less";
 
@@ -44,66 +38,6 @@ function RefreshableImage({
   );
 }
 
-function RefreshableVideo({ item }: { item: ToolMediaItem }) {
-  const [src, setSrc] = useState<string>("");
-
-  useLayoutEffect(() => {
-    let cancelled = false;
-    let objectUrl: string | undefined;
-
-    const load = async () => {
-      if (needsAuthBlobFetch(item.url)) {
-        const apiPath = item.url.replace(/^\/api/, "");
-        const blob = await requestBlob(apiPath);
-        if (cancelled) return;
-        objectUrl = URL.createObjectURL(blob);
-        setSrc(objectUrl);
-        return;
-      }
-      if (item.url.startsWith("/api/")) {
-        const token = getAuthToken();
-        const base = getApiUrl(item.url.replace(/^\/api/, ""));
-        setSrc(
-          token
-            ? `${base}${
-                base.includes("?") ? "&" : "?"
-              }token=${encodeURIComponent(token)}`
-            : base,
-        );
-        return;
-      }
-      setSrc(item.url);
-    };
-
-    void load().catch(() => {
-      if (!cancelled) setSrc("");
-    });
-
-    return () => {
-      cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [item.url]);
-
-  if (!src) {
-    return (
-      <span className={styles.toolMediaFallback}>
-        {item.filename || "video"}
-      </span>
-    );
-  }
-
-  return (
-    <video
-      className={styles.toolMediaVideo}
-      src={src}
-      controls
-      preload="metadata"
-      playsInline
-    />
-  );
-}
-
 export function ToolMediaStrip({
   images,
   videos,
@@ -135,9 +69,21 @@ export function ToolMediaStrip({
           </Image.PreviewGroup>
         </div>
       )}
-      {videos.map((video, idx) => (
-        <RefreshableVideo key={`${video.url}-${idx}`} item={video} />
-      ))}
+      {/* Download card only: an inline player would pull the whole file as
+          soon as the chat opens, which on a slow link looks stuck and slows
+          the user's own downloads. */}
+      {videos.length > 0 && (
+        <div className={styles.messageFiles}>
+          {videos.map((video, idx) => (
+            <MessageFileCard
+              key={`${video.url}-${idx}`}
+              url={video.url}
+              filename={video.filename || "video"}
+              agentId={agentId}
+            />
+          ))}
+        </div>
+      )}
       {files.length > 0 && (
         <div className={styles.messageFiles}>
           {files.map((file, idx) => (

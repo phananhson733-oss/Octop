@@ -7,6 +7,7 @@ Invites store only the role name and read the role when the account is created.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, UploadFile
@@ -20,26 +21,58 @@ from octop.infra.db.repos.user_roles import (
     UserRoleRow,
 )
 from octop.infra.errors import ErrorCode, OctopError
+from octop.infra.users.api_scope import POLICY_API_SCOPE, normalize_api_scope
+from octop.infra.users.expert_access import POLICY_ALLOWED_EXPERT_TEMPLATES
 from octop.infra.users.identity import User
 from octop.infra.users.permissions import ALL_PERMISSION_KEYS, validate_permission_keys
+from octop.infra.users.plugin_access import POLICY_ALLOWED_PLUGIN_UI, normalize_plugin_ui_grants
+from octop.infra.users.resource_grants import normalize_resource_grants
 from octop.infra.users.resource_policy import (
+    POLICY_DEFAULT_ASSISTANT,
+    POLICY_DEFAULT_KNOWLEDGE_BASES,
+    POLICY_DEFAULT_MODEL,
+    POLICY_DEFAULT_PUBLISHED_EXPERT,
+    POLICY_HIDDEN_EXPERT_TABS,
     POLICY_MAX_AGENTS,
+    POLICY_MONTHLY_BUDGET_USD,
     POLICY_TOKEN_QUOTA,
+    POLICY_VISIBLE_NAV,
     POLICY_WORKSPACE_ROOT_DIR,
+    active_policy_value,
+    default_knowledge_bases_of,
+    default_published_experts_of,
+    hidden_expert_tabs_of,
     max_agents_of,
+    monthly_budget_usd_of,
+    normalize_default_knowledge_bases,
+    normalize_default_published_experts,
+    normalize_hidden_expert_tabs,
     normalize_max_agents,
+    normalize_monthly_budget_usd,
     normalize_token_quota,
+    normalize_visible_nav,
     normalize_workspace_root_dir,
     token_quota_of,
+    visible_nav_of,
     workspace_root_dir_of,
 )
 
 router = APIRouter()
 
 _KNOWN_POLICIES = {
+    POLICY_API_SCOPE,
+    POLICY_ALLOWED_EXPERT_TEMPLATES,
+    POLICY_ALLOWED_PLUGIN_UI,
     POLICY_WORKSPACE_ROOT_DIR,
     POLICY_TOKEN_QUOTA,
+    POLICY_MONTHLY_BUDGET_USD,
     POLICY_MAX_AGENTS,
+    POLICY_VISIBLE_NAV,
+    POLICY_DEFAULT_KNOWLEDGE_BASES,
+    POLICY_HIDDEN_EXPERT_TABS,
+    POLICY_DEFAULT_PUBLISHED_EXPERT,
+    POLICY_DEFAULT_ASSISTANT,
+    POLICY_DEFAULT_MODEL,
 }
 
 
@@ -50,6 +83,14 @@ class PolicyItem(BaseModel):
 
 class UserRoleBody(BaseModel):
     user_role_name: str = Field(min_length=1, max_length=64)
+    user_role_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "Public role id. 1-64 letters or underscores; cannot start or end "
+            "with an underscore. Omit to let the server assign one."
+        ),
+    )
     description: str | None = Field(default=None, max_length=500)
     permissions: list[str] = Field(default_factory=list)
     policies: list[PolicyItem] = Field(default_factory=list)
@@ -80,6 +121,30 @@ def _public(server: Any, row: UserRoleRow) -> dict[str, Any]:
     )
 
 
+_ROLE_ID_RE = re.compile(r"^[A-Za-z_]+$")
+_ROLE_ID_MAX = 64
+
+
+def _clean_user_role_id(raw: str | None) -> str | None:
+    """Return a caller-supplied role id, or ``None`` when the server should assign one."""
+    if raw is None:
+        return None
+    role_id = raw.strip()
+    if not role_id:
+        return None
+    if (
+        len(role_id) > _ROLE_ID_MAX
+        or not _ROLE_ID_RE.fullmatch(role_id)
+        or role_id.startswith("_")
+        or role_id.endswith("_")
+    ):
+        raise OctopError(
+            ErrorCode.USER_ROLE_ID_INVALID,
+            "role id must be 1-64 letters or underscores, and cannot start or end with an underscore",
+        )
+    return role_id
+
+
 def _clean_name(raw: str) -> str:
     name = raw.strip()
     if not name or len(name) > 64:
@@ -98,6 +163,11 @@ def _policies_from_fields(
     workspace_root_dir: str | None,
     token_quota: int | None,
     max_agents: int | None,
+    monthly_budget_usd: float | None,
+    visible_nav: str | None,
+    default_knowledge_bases: str | None,
+    hidden_expert_tabs: str | None,
+    default_published_expert: str | None,
 ) -> list[tuple[str, str]]:
     items: list[tuple[str, str]] = []
     root = normalize_workspace_root_dir(workspace_root_dir)
@@ -109,6 +179,21 @@ def _policies_from_fields(
     agents = normalize_max_agents(max_agents)
     if agents is not None:
         items.append((POLICY_MAX_AGENTS, str(agents)))
+    budget = normalize_monthly_budget_usd(monthly_budget_usd)
+    if budget is not None:
+        items.append((POLICY_MONTHLY_BUDGET_USD, str(budget)))
+    nav = normalize_visible_nav(visible_nav)
+    if nav:
+        items.append((POLICY_VISIBLE_NAV, nav))
+    bases = normalize_default_knowledge_bases(default_knowledge_bases)
+    if bases:
+        items.append((POLICY_DEFAULT_KNOWLEDGE_BASES, bases))
+    tabs = normalize_hidden_expert_tabs(hidden_expert_tabs)
+    if tabs:
+        items.append((POLICY_HIDDEN_EXPERT_TABS, tabs))
+    experts = normalize_default_published_experts(default_published_expert)
+    if experts:
+        items.append((POLICY_DEFAULT_PUBLISHED_EXPERT, experts))
     return items
 
 
@@ -121,11 +206,58 @@ def _policies_from_items(items: list[PolicyItem]) -> list[tuple[str, str]]:
             status=400,
         )
     by_name = {item.name: item.value for item in items}
-    return _policies_from_fields(
+    budget_raw = by_name.get(POLICY_MONTHLY_BUDGET_USD)
+    budget = monthly_budget_usd_of(budget_raw)
+    if budget is None and active_policy_value(budget_raw) is not None:
+        raise OctopError(ErrorCode.FORBIDDEN, "monthly budget must be a number >= 0", status=400)
+    normalized = _policies_from_fields(
         workspace_root_dir=by_name.get(POLICY_WORKSPACE_ROOT_DIR),
         token_quota=token_quota_of(by_name.get(POLICY_TOKEN_QUOTA)),
         max_agents=max_agents_of(by_name.get(POLICY_MAX_AGENTS)),
+        monthly_budget_usd=budget,
+        visible_nav=by_name.get(POLICY_VISIBLE_NAV),
+        default_knowledge_bases=by_name.get(POLICY_DEFAULT_KNOWLEDGE_BASES),
+        hidden_expert_tabs=by_name.get(POLICY_HIDDEN_EXPERT_TABS),
+        default_published_expert=by_name.get(POLICY_DEFAULT_PUBLISHED_EXPERT),
     )
+
+    if POLICY_ALLOWED_PLUGIN_UI in by_name:
+        normalized.append(
+            (
+                POLICY_ALLOWED_PLUGIN_UI,
+                normalize_plugin_ui_grants(by_name[POLICY_ALLOWED_PLUGIN_UI]),
+            )
+        )
+    assistant = (by_name.get(POLICY_DEFAULT_ASSISTANT) or "").strip()
+    if assistant and assistant != "off":
+        raise OctopError(
+            ErrorCode.FORBIDDEN,
+            f"{POLICY_DEFAULT_ASSISTANT} accepts only 'off'",
+            status=400,
+        )
+    if assistant:
+        normalized.append((POLICY_DEFAULT_ASSISTANT, assistant))
+    model = (by_name.get(POLICY_DEFAULT_MODEL) or "").strip()
+    provider, _, model_id = model.partition("/")
+    if model and (not provider.strip() or not model_id.strip()):
+        raise OctopError(
+            ErrorCode.FORBIDDEN,
+            f"{POLICY_DEFAULT_MODEL} must be provider/model",
+            status=400,
+        )
+    if model:
+        normalized.append((POLICY_DEFAULT_MODEL, model))
+    scope = normalize_api_scope(by_name.get(POLICY_API_SCOPE))
+    if scope:
+        normalized.append((POLICY_API_SCOPE, scope))
+    if POLICY_ALLOWED_EXPERT_TEMPLATES in by_name:
+        normalized.append(
+            (
+                POLICY_ALLOWED_EXPERT_TEMPLATES,
+                normalize_resource_grants(by_name[POLICY_ALLOWED_EXPERT_TEMPLATES]),
+            )
+        )
+    return normalized
 
 
 def _policies_for_write(body: UserRoleBody | UserRolePatchBody) -> list[tuple[str, str]] | None:
@@ -148,6 +280,11 @@ def public_role(row: UserRoleRow, *, avatar_url: str | None = None) -> dict[str,
         workspace_root_dir = None
         token_quota = None
         max_agents = None
+        monthly_budget_usd = None
+        visible_nav = None
+        default_knowledge_bases: list[str] = []
+        hidden_expert_tabs: list[str] = []
+        default_published_experts: list[str] = []
     else:
         permissions = list(row.permissions)
         system_role = "user"
@@ -155,6 +292,15 @@ def public_role(row: UserRoleRow, *, avatar_url: str | None = None) -> dict[str,
         workspace_root_dir = workspace_root_dir_of(row.policy_value(POLICY_WORKSPACE_ROOT_DIR))
         token_quota = token_quota_of(row.policy_value(POLICY_TOKEN_QUOTA))
         max_agents = max_agents_of(row.policy_value(POLICY_MAX_AGENTS))
+        monthly_budget_usd = monthly_budget_usd_of(row.policy_value(POLICY_MONTHLY_BUDGET_USD))
+        visible_nav = visible_nav_of(row.policy_value(POLICY_VISIBLE_NAV))
+        default_knowledge_bases = default_knowledge_bases_of(
+            row.policy_value(POLICY_DEFAULT_KNOWLEDGE_BASES)
+        )
+        hidden_expert_tabs = hidden_expert_tabs_of(row.policy_value(POLICY_HIDDEN_EXPERT_TABS))
+        default_published_experts = default_published_experts_of(
+            row.policy_value(POLICY_DEFAULT_PUBLISHED_EXPERT)
+        )
     return {
         "user_role_id": row.user_role_id,
         "user_role_name": row.user_role_name,
@@ -167,6 +313,11 @@ def public_role(row: UserRoleRow, *, avatar_url: str | None = None) -> dict[str,
         "workspace_root_dir": workspace_root_dir,
         "token_quota": token_quota,
         "max_agents": max_agents,
+        "monthly_budget_usd": monthly_budget_usd,
+        "visible_nav": visible_nav,
+        "default_knowledge_bases": default_knowledge_bases,
+        "hidden_expert_tabs": hidden_expert_tabs,
+        "default_published_experts": default_published_experts,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
         "avatar_icon": row.avatar_icon,
@@ -175,6 +326,10 @@ def public_role(row: UserRoleRow, *, avatar_url: str | None = None) -> dict[str,
 
 
 def _name_taken(exc: ValueError) -> None:
+    if str(exc) == "id_taken":
+        raise OctopError(
+            ErrorCode.USER_ROLE_ID_TAKEN, "role id already exists", status=409
+        ) from exc
     if str(exc) != "name_taken":
         raise exc
     raise OctopError(ErrorCode.FORBIDDEN, "role name already exists", status=409) from exc
@@ -206,6 +361,7 @@ async def create_user_role(
             description=_clean_description(body.description),
             permissions=permissions,
             policies=policies,
+            user_role_id=_clean_user_role_id(body.user_role_id),
         )
     except ValueError as exc:
         _name_taken(exc)
@@ -218,7 +374,15 @@ async def create_user_role(
     return _public(server, row)
 
 
-@router.patch("/{user_role_id}", summary="Update a role template")
+@router.patch(
+    "/{user_role_id}",
+    summary="Update a role template",
+    description="Permission keys added or removed here also reach the accounts already in the "
+    "role; keys an account holds apart from the role stay. The `default_published_expert` "
+    "policy takes comma-separated published expert ids; templates added here are installed for "
+    "the role's accounts that have no expert from them (`default_expert_installed` counts the "
+    "accounts), removed ones delete nothing.",
+)
 async def patch_user_role(
     user_role_id: str,
     body: UserRolePatchBody,
@@ -266,13 +430,21 @@ async def patch_user_role(
         except ValueError as exc:
             raise OctopError(ErrorCode.FORBIDDEN, str(exc), status=400) from exc
         _assert_can_assign(actor, permissions)
+    policies = _policies_for_write(body)
+    # Older dashboards rebuild the policy array without this security boundary.
+    # Omission must not silently restore unrestricted UI access.
+    if policies is not None:
+        for key in (POLICY_ALLOWED_PLUGIN_UI, POLICY_ALLOWED_EXPERT_TEMPLATES, POLICY_API_SCOPE):
+            previous = current.policy_value(key)
+            if previous is not None and not any(name == key for name, _ in policies):
+                policies.append((key, previous))
     try:
         updated = _repo(server).update(
             user_role_id,
             user_role_name=name,
             description=description,
             permissions=permissions,
-            policies=_policies_for_write(body),
+            policies=policies,
             avatar_icon=avatar_icon,
         )
     except ValueError as exc:
@@ -284,7 +456,21 @@ async def patch_user_role(
         action="user_role.update",
         target=updated.user_role_name,
     )
-    return _public(server, updated)
+    if permissions is not None:
+        await server.user_manager.apply_role_permission_change(
+            user_role_id, current.permissions, updated.permissions
+        )
+    payload = _public(server, updated)
+    # Newly named templates also reach the accounts already in the role.
+    before = default_published_experts_of(current.policy_value(POLICY_DEFAULT_PUBLISHED_EXPERT))
+    added = [e for e in payload["default_published_experts"] if e not in before]
+    if added:
+        from octop.infra.agents.experts.default_agent import backfill_role_published_expert
+
+        payload["default_expert_installed"] = await backfill_role_published_expert(
+            server, user_role_id, added
+        )
+    return payload
 
 
 @router.delete("/{user_role_id}", status_code=204, summary="Delete a role template")
