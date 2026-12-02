@@ -51,6 +51,13 @@ router = APIRouter(prefix="/update", tags=["update"])
 _STABLE_ONLY_KEY = "update.stable_only"
 _CACHE_INTERNAL = frozenset({"latest_any", "latest_stable", "description"})
 
+# This fork ships its own changes; a PyPI upgrade would overwrite them with upstream
+# Octop. Ship new versions by rebuilding the image instead.
+SELF_UPDATE_DISABLED = True
+_SELF_UPDATE_DISABLED_MESSAGE = (
+    "self-update is disabled for this custom build; redeploy the image to upgrade"
+)
+
 
 class UpdateSettingsBody(BaseModel):
     stable_only: bool = Field(..., description="When true, automatic checks ignore pre-releases")
@@ -103,7 +110,7 @@ def _present_status(
     latest_any = cached.get("latest_any") or cached.get("latest_version")
     latest_stable = cached.get("latest_stable")
     latest = _channel_latest(latest_any, latest_stable, include_prerelease=include_prerelease)
-    has_update = bool(latest and is_newer(latest, current))
+    has_update = bool(latest and is_newer(latest, current)) and not SELF_UPDATE_DISABLED
     description = cached.get("description")
     notes = parse_changelog_for_version(description, latest) if has_update and latest else None
     return {
@@ -114,6 +121,7 @@ def _present_status(
         "description": description,
         "has_update": has_update,
         "is_editable": get_editable_path() is not None,
+        "self_update_disabled": SELF_UPDATE_DISABLED,
         "service_mode": detect_service_mode(),
         "desktop": _is_desktop_process(),
         "error": cached.get("error"),
@@ -328,6 +336,8 @@ async def trigger_upgrade(
     server: Any = Depends(get_server),
     _: Any = Depends(require_permission("update")),
 ) -> dict[str, Any]:
+    if SELF_UPDATE_DISABLED:
+        raise OctopError(ErrorCode.FORBIDDEN, _SELF_UPDATE_DISABLED_MESSAGE)
     if get_editable_path() is not None:
         raise OctopError(
             ErrorCode.FORBIDDEN,

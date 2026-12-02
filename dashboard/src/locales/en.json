@@ -3821,6 +3821,7 @@
       "restartHint": "Please restart GGwork for the update to take effect.",
       "restartCommand": "Restart command",
       "editableHint": "Development install detected. Use git pull to update.",
+      "selfUpdateDisabledHint": "This is a custom build. Upgrading here would replace it with upstream Octop; redeploy the image instead.",
       "networkError": "Could not reach update server. Check your network.",
       "mirrorSource": "Version info served by mirror {{source}}; it may lag slightly behind pypi.org.",
       "errors": {

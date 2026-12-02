@@ -410,6 +410,13 @@ export default function UpdateConfig() {
             </div>
           )}
 
+          {status?.self_update_disabled && (
+            <div className={`${styles.alert} ${styles.alertWarn}`}>
+              <AlertTriangle size={15} />
+              <span>{t("advancedSettings.update.selfUpdateDisabledHint")}</span>
+            </div>
+          )}
+
           {status?.error && (
             <div className={`${styles.alert} ${styles.alertError}`}>
               <XCircle size={15} />

@@ -24,6 +24,44 @@ def _clear_update_status_cache() -> None:
     update_store.clear_cached_status()
 
 
+@pytest.fixture(autouse=True)
+def _self_update_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The upstream tests below cover the self-update flow; this fork disables it.
+    monkeypatch.setattr(update_router, "SELF_UPDATE_DISABLED", False)
+
+
+@pytest.mark.asyncio
+async def test_trigger_upgrade_rejected_when_self_update_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(update_router, "SELF_UPDATE_DISABLED", True)
+
+    async def boom(*_: object, **__: object) -> None:
+        raise AssertionError("must not start an upgrade task")
+
+    monkeypatch.setattr(update_router, "create_task", boom)
+    with pytest.raises(OctopError) as exc:
+        await update_router.trigger_upgrade(
+            request=Request({"type": "http", "headers": []}),
+            body=update_router.UpgradeBody(),
+            server=_settings_server(),
+            _=None,
+        )
+    assert exc.value.code == ErrorCode.FORBIDDEN
+
+
+def test_status_hides_update_when_self_update_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(update_router, "SELF_UPDATE_DISABLED", True)
+    status = update_router._present_status(
+        {"current_version": "1.0.2", "latest_any": "1.0.3", "latest_stable": "1.0.3"},
+        stable_only=True,
+        include_prerelease=False,
+    )
+    assert status["has_update"] is False
+    assert status["self_update_disabled"] is True
+    assert status["latest_version"] == "1.0.3"
+
+
 @pytest.mark.asyncio
 async def test_update_status_reprobes_after_cache_ttl(
     monkeypatch: pytest.MonkeyPatch,
