@@ -50,7 +50,7 @@ CODEX_ATTRIBUTION_VERSION = (
 CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
 CODEX_MODELS_URL = f"{CODEX_BASE_URL}/models"
 # Codex CLI version reported to the model catalog; the backend filters models by it.
-CODEX_CLIENT_VERSION = "0.162.0"
+CODEX_CLIENT_VERSION = "0.166.0"
 
 
 class CodexOAuthCredentials(TypedDict):
