@@ -7,7 +7,6 @@ Uses ``agent.workspace`` via :mod:`.backend_files` —
 from __future__ import annotations
 
 import base64
-import contextlib
 import json
 import logging
 import mimetypes
@@ -371,6 +370,21 @@ def enrich_tool_message_content(content: Any, *, agent_id: str) -> Any:
     )
 
 
+def _with_content(message: Any, content: Any) -> Any:
+    """A copy of *message* carrying the dashboard *content*.
+
+    Stream chunks hold the same message objects as graph state, and a later
+    middleware write persists whatever they carry. Rewriting them in place put
+    dashboard preview URLs into the history the model is sent.
+    """
+    if isinstance(message, dict):
+        return {**message, "content": content}
+    model_copy = getattr(message, "model_copy", None)
+    if callable(model_copy):
+        return model_copy(update={"content": content})
+    return message
+
+
 def enrich_tool_result_for_dashboard(
     chunk: dict[str, Any],
     *,
@@ -382,22 +396,11 @@ def enrich_tool_result_for_dashboard(
 
     out_messages: list[Any] = []
     for message in messages:
-        if isinstance(message, dict):
-            content = message.get("content")
-            enriched = enrich_tool_message_content(content, agent_id=agent_id)
-            if enriched is not content:
-                msg_copy = dict(message)
-                msg_copy["content"] = enriched
-                out_messages.append(msg_copy)
-            else:
-                out_messages.append(message)
-        else:
-            content = getattr(message, "content", None)
-            enriched = enrich_tool_message_content(content, agent_id=agent_id)
-            if enriched is not content:
-                with contextlib.suppress(AttributeError):
-                    message.content = enriched
-            out_messages.append(message)
+        content = extract_message_content(message)
+        enriched = enrich_tool_message_content(content, agent_id=agent_id)
+        out_messages.append(
+            _with_content(message, enriched) if enriched is not content else message
+        )
 
     out = dict(chunk)
     out["messages"] = out_messages
@@ -432,31 +435,16 @@ async def enrich_tool_result_with_backend(
                     workspace=workspace,
                 )
                 if plain_enriched != content:
-                    if isinstance(message, dict):
-                        msg_copy = dict(message)
-                        msg_copy["content"] = plain_enriched
-                        out_messages.append(msg_copy)
-                    else:
-                        with contextlib.suppress(AttributeError):
-                            message.content = plain_enriched
-                        out_messages.append(message)
+                    out_messages.append(_with_content(message, plain_enriched))
                     continue
 
         enriched = await _amap_content_blocks(
             content,
             lambda block: _enrich_block_with_backend(block, agent_id=agent_id, workspace=workspace),
         )
-        if enriched is content:
-            out_messages.append(message)
-            continue
-        if isinstance(message, dict):
-            msg_copy = dict(message)
-            msg_copy["content"] = enriched
-            out_messages.append(msg_copy)
-        else:
-            with contextlib.suppress(AttributeError):
-                message.content = enriched
-            out_messages.append(message)
+        out_messages.append(
+            _with_content(message, enriched) if enriched is not content else message
+        )
 
     out = dict(chunk)
     out["messages"] = out_messages

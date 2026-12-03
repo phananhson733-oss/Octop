@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from deepagents.backends.local_shell import LocalShellBackend
+from langchain_core.messages import ToolMessage
 from octop_harness.backends import resolve_backend
 from octop_harness.backends.workspace import BackendWorkspace
 
@@ -21,6 +22,7 @@ from octop.infra.gateway.media.ingress import AgentBackedMediaBackend
 from octop.infra.gateway.media.tool_media import (
     attachment_frames_from_tool_result,
     enrich_media_block_preview,
+    enrich_tool_result_for_dashboard,
     enrich_tool_result_with_backend,
     iter_media_blocks,
 )
@@ -696,3 +698,43 @@ def test_attachment_frame_dedup_key_prefers_path() -> None:
         == "path:outbound/a.png"
     )
     assert attachment_frame_dedup_key({"preview_url": "/api/x"}) == "url:/api/x"
+
+
+def _screenshot_message(path: Path) -> tuple[ToolMessage, dict[str, object]]:
+    block = {
+        "type": "image",
+        "source": {"type": "url", "url": path.as_uri(), "media_type": "image/png"},
+        "filename": path.name,
+    }
+    return ToolMessage(content=[block], tool_call_id="c1", name="browser_use"), block
+
+
+@pytest.mark.asyncio
+async def test_backend_enrichment_leaves_the_state_message_untouched() -> None:
+    with tempfile.TemporaryDirectory() as ws:
+        shot = Path(tempfile.mkdtemp()) / "shot.png"
+        shot.write_bytes(b"IMG")
+        message, block = _screenshot_message(shot)
+        enriched = await enrich_tool_result_with_backend(
+            {"type": "tool_result", "messages": [message]},
+            agent_id="A1",
+            workspace=_workspace(ws),
+        )
+        assert message.content == [block]
+        assert block["source"]["url"] == shot.as_uri()  # type: ignore[index]
+        sent = enriched["messages"][0]
+        assert sent is not message
+        assert sent.content[0]["preview_url"].startswith("/api/agents/A1/media/preview")
+
+
+def test_dashboard_enrichment_leaves_the_state_message_untouched() -> None:
+    shot = Path(tempfile.mkdtemp()) / "shot.png"
+    shot.write_bytes(b"IMG")
+    message, block = _screenshot_message(shot)
+    enriched = enrich_tool_result_for_dashboard(
+        {"type": "tool_result", "messages": [message]}, agent_id="A1"
+    )
+    assert message.content == [block]
+    sent = enriched["messages"][0]
+    assert sent is not message
+    assert sent.content[0]["preview_url"].startswith("/api/agents/A1/media/preview")
