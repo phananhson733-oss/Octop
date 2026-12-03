@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -224,6 +226,54 @@ def test_payload_without_a_system_prompt_still_sends_instructions() -> None:
     model = build_codex_chat_model(model_id="gpt-6-astra", base_url=CODEX_URL, api_key="t")
     payload = model._get_request_payload([HumanMessage("hi")])
     assert payload["instructions"]
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="file:// paths are POSIX-shaped")
+
+
+def _url_image(url: str) -> dict[str, Any]:
+    return {
+        "type": "image",
+        "source": {"type": "url", "url": url, "media_type": "image/png"},
+        "filename": "shot.png",
+    }
+
+
+def _image_urls(node: Any) -> list[str]:
+    if isinstance(node, dict):
+        found = [node["image_url"]] if isinstance(node.get("image_url"), str) else []
+        return found + [url for value in node.values() for url in _image_urls(value)]
+    if isinstance(node, list):
+        return [url for value in node for url in _image_urls(value)]
+    return []
+
+
+def _screenshot_history(content: list[dict[str, Any]]) -> list[Any]:
+    return [
+        HumanMessage("look at the page"),
+        AIMessage("", tool_calls=[{"name": "browser_use", "args": {}, "id": "call_1"}]),
+        ToolMessage(content=content, tool_call_id="call_1", name="browser_use"),
+    ]
+
+
+@posix_only
+def test_payload_inlines_a_stored_screenshot(tmp_path: Path) -> None:
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    model = build_codex_chat_model(model_id="gpt-6.2-sol", base_url=CODEX_URL, api_key="t")
+    payload = model._get_request_payload(
+        _screenshot_history([_url_image(shot.as_uri()), {"type": "text", "text": "saved"}])
+    )
+    assert _image_urls(payload) == ["data:image/png;base64,iVBORw0KGgo="]
+
+
+def test_payload_never_sends_an_image_url_the_backend_rejects() -> None:
+    # A dashboard preview URL that reached thread history (2026-12-03 browser screenshot)
+    preview = "/api/agents/A1/media/preview?source=file%3A%2F%2F%2Fgone.png&mime_type=image%2Fpng"
+    model = build_codex_chat_model(model_id="gpt-6.2-sol", base_url=CODEX_URL, api_key="t")
+    payload = model._get_request_payload(_screenshot_history([_url_image(preview)]))
+    assert _image_urls(payload) == []
+    assert "/api/agents/" not in json.dumps(payload)
 
 
 @pytest.mark.asyncio

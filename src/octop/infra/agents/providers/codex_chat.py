@@ -14,6 +14,7 @@ from collections.abc import Callable
 from typing import Any
 
 from langchain_openai import ChatOpenAI
+from octop_harness.llm.factory import _sanitize_input_messages
 from pydantic import Field
 
 from octop.infra.agents.providers.codex_apply import CODEX_PROVIDER_NAME
@@ -65,6 +66,9 @@ class CodexChatOpenAI(ChatOpenAI):
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
+        # The backend only takes inline base64 images: turn stored ``file://`` screenshots into
+        # data, and any other image URL into a text stand-in, as harness-built models do
+        input_ = _sanitize_input_messages(input_)
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         items = payload.get("input")
         if isinstance(items, list):
