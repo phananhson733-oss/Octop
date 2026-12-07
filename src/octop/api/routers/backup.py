@@ -27,6 +27,7 @@ from octop.infra.backup.auto import (
 )
 from octop.infra.backup.store import (
     BackupFileInfo,
+    backup_staging_dir,
     delete_backup_file,
     list_backup_files,
     normalize_backup_filename,
@@ -107,7 +108,7 @@ def _create_and_store_manual_backup(
     options: CreateBackupBody,
 ) -> BackupFileInfo:
     """Sync create + place for ``asyncio.to_thread`` (keeps the event loop free)."""
-    with tempfile.TemporaryDirectory() as tmp:
+    with backup_staging_dir(paths) as tmp:
         tmp_path = Path(tmp) / "backup.tar.gz"
         filename = create_system_backup(
             paths=paths,

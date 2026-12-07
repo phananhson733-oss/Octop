@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -15,9 +14,12 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from octop.config import BackupConfig, OctopConfig, load_config
 from octop.infra.backup.store import (
     BackupFileInfo,
+    backup_staging_dir,
     is_auto_backup_filename,
     place_backup_file,
     prune_auto_backups,
+    sweep_stale_staging,
+    verify_backup_archive,
 )
 from octop.infra.backup.system_archive import create_system_backup
 from octop.infra.cron.trigger import build_trigger
@@ -162,8 +164,15 @@ def create_and_store_auto_backup(
     include_knowledge: bool = True,
     include_chats: bool = False,
 ) -> tuple[BackupFileInfo, list[str]]:
-    """Create a selected-content system backup with the auto prefix and prune."""
-    with tempfile.TemporaryDirectory() as tmp:
+    """Create a selected-content system backup with the auto prefix and prune.
+
+    Auto backups leave out agent checkpoint rows and large workspace media (see
+    ``create_system_backup``). The archive is built on the backups disk, read back
+    in full, and only then put in place; older auto backups are pruned after that,
+    so a failed run never removes the previous good one.
+    """
+    sweep_stale_staging(paths)
+    with backup_staging_dir(paths) as tmp:
         tmp_path = Path(tmp) / "backup.tar.gz"
         suggested = create_system_backup(
             paths=paths,
@@ -177,7 +186,10 @@ def create_and_store_auto_backup(
             include_plugins=include_plugins,
             include_knowledge=include_knowledge,
             include_chats=include_chats,
+            include_checkpoints=False,
+            skip_large_media=True,
         )
+        verify_backup_archive(tmp_path)
         filename = to_auto_backup_filename(suggested)
         entry = place_backup_file(paths, filename, tmp_path)
     deleted = prune_auto_backups(paths, keep=retention_count)
