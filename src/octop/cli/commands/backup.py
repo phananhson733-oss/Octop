@@ -9,7 +9,7 @@ import click
 
 from octop.config import load_config
 from octop.infra.backup.auto import create_and_store_auto_backup
-from octop.infra.backup.store import place_backup_file
+from octop.infra.backup.store import backup_staging_dir, place_backup_file
 from octop.infra.backup.system_archive import create_system_backup, restore_system_backup
 from octop.infra.db.factory import open_database
 from octop.infra.db.migrate import run_migrations
@@ -57,7 +57,14 @@ def create(
     services = build_shared_services(db=db, paths=paths, config=config)
     rows = services.agent_repo.list_all()
     try:
-        with tempfile.TemporaryDirectory() as tmp:
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+        staging = (
+            backup_staging_dir(paths)
+            if output is None
+            else tempfile.TemporaryDirectory(dir=output.parent, prefix=".staging-")
+        )
+        with staging as tmp:
             tmp_path = Path(tmp) / "backup.tar.gz"
             suggested = create_system_backup(
                 paths=paths,
@@ -78,7 +85,6 @@ def create(
                 size = entry.size
             else:
                 dest = output
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 tmp_path.replace(dest)
                 size = dest.stat().st_size
     finally:

@@ -9,6 +9,7 @@ import os
 import shutil
 import tarfile
 import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,12 @@ from octop.infra.backup.chats import (
     strip_chat_tables_from_sqlite_file,
 )
 from octop.infra.backup.manifest import MANIFEST_VERSION, AgentBackupEntry, BackupManifest
-from octop.infra.backup.pg_dump import dump_postgres, restore_postgres
+from octop.infra.backup.pg_dump import (
+    CHECKPOINT_RESTORE_KEEP,
+    CHECKPOINT_TABLES,
+    dump_postgres,
+    restore_postgres,
+)
 from octop.infra.backup.snapshot import (
     capture_jwt_secret_from_pool,
     capture_users_from_pool,
@@ -81,6 +87,33 @@ _SKIP_DIR_NAMES = frozenset(
 )
 
 
+# Auto backups leave older large workspace media out (rendered videos, their zip
+# bundles); media changed in the last few days is still packed so fresh renders
+# are covered. Restore copies workspace files one by one and never deletes, so
+# live media stays.
+LARGE_MEDIA_MIN_BYTES = 10 * 1024 * 1024
+RECENT_MEDIA_SECONDS = 3 * 86400
+_LARGE_MEDIA_SUFFIXES = frozenset(
+    {
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".m4v",
+        ".avi",
+        ".mp3",
+        ".wav",
+        ".m4a",
+        ".aac",
+        ".flac",
+        ".zip",
+    }
+)
+_SKIPPED_MEDIA_ARC = "skipped-media.json"
+# Free space kept on the disk after the estimated peak of a backup run.
+_FREE_SPACE_MARGIN_BYTES = 1024**3
+
+
 def _timestamp() -> str:
     return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 
@@ -104,16 +137,20 @@ def _should_skip_path(
     )
 
 
-def _add_dir(
-    tf: tarfile.TarFile,
+def _collect_dir(
     src: Path,
     arc_root: str,
     *,
     skip_chats: bool,
     system_files_path: str = "",
-) -> None:
+    skip_large_media: bool = False,
+) -> tuple[list[tuple[Path, str, int]], list[dict[str, Any]]]:
+    """Return ``(files, skipped_media)``; files are ``(path, arcname, size)``."""
+    files: list[tuple[Path, str, int]] = []
+    skipped: list[dict[str, Any]] = []
     if not src.is_dir():
-        return
+        return files, skipped
+    recent_cutoff = time.time() - RECENT_MEDIA_SECONDS
     for path in sorted(src.rglob("*")):
         if not path.is_file():
             continue
@@ -124,7 +161,65 @@ def _add_dir(
             system_files_path=system_files_path,
         ):
             continue
-        tf.add(path, arcname=f"{arc_root}/{rel.as_posix()}")
+        st = path.stat()
+        size = st.st_size
+        if (
+            skip_large_media
+            and size >= LARGE_MEDIA_MIN_BYTES
+            and st.st_mtime < recent_cutoff
+            and path.suffix.lower() in _LARGE_MEDIA_SUFFIXES
+        ):
+            skipped.append({"path": rel.as_posix(), "size": size})
+            continue
+        files.append((path, f"{arc_root}/{rel.as_posix()}", size))
+    return files, skipped
+
+
+def _add_files(tf: tarfile.TarFile, files: list[tuple[Path, str, int]]) -> None:
+    for path, arcname, _size in files:
+        try:
+            tf.add(path, arcname=arcname)
+        except FileNotFoundError:
+            # Agents keep writing while a backup runs; a file deleted since the scan is fine.
+            logger.info("backup: %s disappeared before it was packed", path)
+
+
+def _database_estimate_bytes(pool: DatabasePool, excluded_tables: tuple[str, ...]) -> int:
+    """Upper-bound guess of the dump size: database size minus tables without data."""
+    if pool.dialect != "postgresql":
+        path = getattr(pool, "path", None)
+        if not isinstance(path, Path):
+            return 0
+        return sum(
+            p.stat().st_size for p in (path, path.with_name(path.name + "-wal")) if p.is_file()
+        )
+    with pool.connect() as conn:
+        row = conn.execute("SELECT pg_database_size(current_database())").fetchone()
+        total = int(row[0])
+        for table in excluded_tables:
+            found = conn.execute(
+                "SELECT pg_total_relation_size(to_regclass(?))", (f"public.{table}",)
+            ).fetchone()
+            total -= int(found[0] or 0)
+    return max(total, 0)
+
+
+def _check_free_space(staging_dir: Path, *, database_bytes: int, file_bytes: int) -> None:
+    """Refuse to start when the run would fill the disk.
+
+    Peak use while packing: the database dump plus the archive that contains it
+    and every selected file (no compression assumed).
+    """
+    need = 2 * database_bytes + file_bytes + _FREE_SPACE_MARGIN_BYTES
+    free = shutil.disk_usage(staging_dir).free
+    if free < need:
+        gib = 1024**3
+        raise OctopError(
+            ErrorCode.BACKUP_DISK_FULL,
+            f"not enough free disk space for the backup: about {need / gib:.1f} GB needed, "
+            f"{free / gib:.1f} GB free under {staging_dir}",
+            details={"need_gb": f"{need / gib:.1f}", "free_gb": f"{free / gib:.1f}"},
+        )
 
 
 def _system_files_path_from_row(row: Any) -> str:
@@ -153,6 +248,7 @@ def _build_manifest(
     include_plugins: bool,
     include_knowledge: bool,
     include_chats: bool,
+    include_checkpoints: bool,
 ) -> BackupManifest:
     try:
         schema_version = _current_version(pool)
@@ -182,6 +278,7 @@ def _build_manifest(
         includes_plugins=include_plugins,
         includes_knowledge=include_knowledge,
         includes_chats=include_chats,
+        includes_checkpoints=include_checkpoints,
     )
 
 
@@ -220,6 +317,8 @@ def create_system_backup(
     include_plugins: bool = True,
     include_knowledge: bool = True,
     include_chats: bool = False,
+    include_checkpoints: bool = True,
+    skip_large_media: bool = False,
 ) -> str:
     """Write a ``.tar.gz`` archive to *dest* (streamed to disk).
 
@@ -228,6 +327,14 @@ def create_system_backup(
     because thread/session history usually dominates archive size. Restore
     keeps live chats and omitted directories when the manifest says they were
     not packed.
+
+    ``include_checkpoints=False`` leaves the agent checkpoint tables' rows out of
+    a PostgreSQL dump; restore then keeps the live checkpoint tables untouched.
+    ``skip_large_media`` leaves workspace video/audio/zip files of at least
+    ``LARGE_MEDIA_MIN_BYTES`` that have not changed for ``RECENT_MEDIA_SECONDS``
+    out and lists them in ``skipped-media.json``.
+    Temporary files (the dump) are written next to *dest*, and the run is refused
+    up front when that disk cannot hold it.
 
     Returns the suggested basename (``octop-backup-….tar.gz``). Callers that
     need a different name should rename/move *dest* afterward.
@@ -261,6 +368,7 @@ def create_system_backup(
         include_plugins=include_plugins,
         include_knowledge=include_knowledge,
         include_chats=include_chats,
+        include_checkpoints=include_checkpoints or pool.dialect != "postgresql",
     )
     for entry in manifest.agents:
         entry.workspace_included = entry.agent_id in workspaces
@@ -269,8 +377,51 @@ def create_system_backup(
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = dest.with_name(dest.name + ".partial")
 
+    files: list[tuple[Path, str, int]] = []
+    skipped_media: list[dict[str, Any]] = []
+    if include_workspaces:
+        for row in agent_rows:
+            agent_id = str(row.agent_id)
+            ws = workspaces.get(agent_id)
+            if ws is None:
+                continue
+            ws_files, ws_skipped = _collect_dir(
+                ws,
+                f"{_WORKSPACES_DIR}/{agent_id}",
+                skip_chats=not include_chats,
+                system_files_path=_system_files_path_from_row(row),
+                skip_large_media=skip_large_media,
+            )
+            files.extend(ws_files)
+            skipped_media.extend({"agent_id": agent_id, **item} for item in ws_skipped)
+    for enabled, root, arc_root in (
+        (include_skill_packages, paths.skill_packages_dir, _SKILL_PACKAGES_DIR),
+        (include_plugins, paths.plugins_dir, _PLUGINS_DIR),
+        (include_knowledge, paths.knowledge_dir, _KNOWLEDGE_DIR),
+    ):
+        if enabled and root.is_dir():
+            files.extend(_collect_dir(root, arc_root, skip_chats=False)[0])
+
+    excluded_tables: tuple[str, ...] = () if include_chats else CHAT_TABLES_CHILD_FIRST
+    if pool.dialect == "postgresql" and not include_checkpoints:
+        excluded_tables = (*excluded_tables, *CHECKPOINT_TABLES)
+    database_bytes = _database_estimate_bytes(pool, excluded_tables)
+    history_v2 = paths.root / "history_v2.sqlite"
+    if include_chats:
+        # Snapshotted next to the dump, then packed: counts like the database.
+        database_bytes += sum(
+            p.stat().st_size
+            for p in (history_v2, history_v2.with_name(history_v2.name + "-wal"))
+            if p.is_file()
+        )
+    _check_free_space(
+        dest.parent,
+        database_bytes=database_bytes,
+        file_bytes=sum(size for _path, _arc, size in files),
+    )
+
     try:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".staging-") as tmp:
             root = Path(tmp)
             db_dest = root / db_arc
             history_path = paths.root / "history_v2.sqlite"
@@ -286,7 +437,7 @@ def create_system_backup(
                 dump_postgres(
                     db_config.postgresql_conninfo(),
                     db_dest,
-                    exclude_table_data=() if include_chats else CHAT_TABLES_CHILD_FIRST,
+                    exclude_table_data=excluded_tables,
                 )
             else:
                 assert isinstance(pool, SqlitePool)
@@ -306,8 +457,25 @@ def create_system_backup(
                 cfg_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(env_path, cfg_dir / "env")
 
+            skipped_path = root / _SKIPPED_MEDIA_ARC
+            if skipped_media:
+                skipped_path.write_text(
+                    json.dumps(
+                        {
+                            "min_bytes": LARGE_MEDIA_MIN_BYTES,
+                            "recent_seconds_kept": RECENT_MEDIA_SECONDS,
+                            "files": skipped_media,
+                        },
+                        ensure_ascii=False,
+                        indent=1,
+                    ),
+                    encoding="utf-8",
+                )
+
             with tarfile.open(partial, mode="w:gz") as tf:
                 tf.add(manifest_path, arcname=_MANIFEST_NAME)
+                if skipped_media:
+                    tf.add(skipped_path, arcname=_SKIPPED_MEDIA_ARC)
                 tf.add(db_dest, arcname=db_arc)
                 if history_dest.exists():
                     tf.add(history_dest, arcname="history/history_v2.sqlite")
@@ -320,39 +488,7 @@ def create_system_backup(
                     )
                 if include_config and env_path.is_file():
                     tf.add(root / _CONFIG_DIR / "env", arcname=f"{_CONFIG_DIR}/env")
-                if include_workspaces:
-                    for row in agent_rows:
-                        agent_id = str(row.agent_id)
-                        ws = workspaces.get(agent_id)
-                        if ws is not None:
-                            _add_dir(
-                                tf,
-                                ws,
-                                f"{_WORKSPACES_DIR}/{agent_id}",
-                                skip_chats=not include_chats,
-                                system_files_path=_system_files_path_from_row(row),
-                            )
-                if include_skill_packages and paths.skill_packages_dir.is_dir():
-                    _add_dir(
-                        tf,
-                        paths.skill_packages_dir,
-                        _SKILL_PACKAGES_DIR,
-                        skip_chats=False,
-                    )
-                if include_plugins and paths.plugins_dir.is_dir():
-                    _add_dir(
-                        tf,
-                        paths.plugins_dir,
-                        _PLUGINS_DIR,
-                        skip_chats=False,
-                    )
-                if include_knowledge and paths.knowledge_dir.is_dir():
-                    _add_dir(
-                        tf,
-                        paths.knowledge_dir,
-                        _KNOWLEDGE_DIR,
-                        skip_chats=False,
-                    )
+                _add_files(tf, files)
 
         partial.replace(dest)
     except Exception:
@@ -533,7 +669,11 @@ def restore_system_backup(
 
         ownership_remap: dict[str, int] | None = None
         if pool.dialect == "postgresql":
-            restore_postgres(db_config.postgresql_conninfo(), db_path)
+            restore_postgres(
+                db_config.postgresql_conninfo(),
+                db_path,
+                keep_live_tables=() if manifest.includes_checkpoints else CHECKPOINT_RESTORE_KEEP,
+            )
         else:
             if isinstance(pool, SqlitePool):
                 restore_sqlite_into_pool(db_path, pool)
@@ -619,6 +759,27 @@ def restore_system_backup(
             shutil.copy2(src_file, dest)
             restored_workspaces += 1
 
+        missing_media: list[str] = []
+        skipped_media_path = extracted / _SKIPPED_MEDIA_ARC
+        if skipped_media_path.is_file():
+            skipped = json.loads(skipped_media_path.read_text(encoding="utf-8")).get("files", [])
+            for item in skipped:
+                agent_id = str(item.get("agent_id", ""))
+                rel_path = str(item.get("path", ""))
+                if not agent_id or not rel_path:
+                    continue
+                dest_root = workspace_by_agent.get(agent_id)
+                if dest_root is None:
+                    agent_row = agent_repo.get(agent_id)
+                    dest_root = workspace_dir_from_config_json(
+                        None if agent_row is None else agent_row.config_json,
+                        paths=paths,
+                        agent_id=agent_id,
+                        ensure=False,
+                    )
+                if not (dest_root / rel_path).is_file():
+                    missing_media.append(f"{agent_id}/{rel_path}")
+
         restored_skill_package_files = 0
         if manifest.includes_skill_packages:
             restored_skill_package_files = _replace_tree_from_archive(
@@ -658,6 +819,9 @@ def restore_system_backup(
         "knowledge_files": restored_knowledge_files,
         "restore_config": restore_config,
         "chats_restored": manifest.includes_chats,
+        "checkpoints_restored": manifest.includes_checkpoints,
+        # Large media left out of the archive and not present on this machine.
+        "missing_workspace_media": missing_media,
         "preserved_chat_rows": preserved_chat_rows,
         "skipped_chat_rows": skipped_chat_rows,
         "users_preserved": effective_preserve_users,

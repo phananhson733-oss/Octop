@@ -92,6 +92,8 @@ export const backupApi = {
     name: string;
     agents: number;
     workspace_files: number;
+    /** Large media an auto backup left out that this machine does not have. */
+    missing_workspace_media?: string[];
   }> => {
     const qs = restoreConfig ? "" : "?restore_config=false";
     return request(

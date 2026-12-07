@@ -145,6 +145,16 @@ export function BackupOperationProvider({ children }: { children: ReactNode }) {
             files: result.workspace_files,
           }),
         );
+        const missing = result.missing_workspace_media ?? [];
+        if (missing.length > 0) {
+          message.warning(
+            t("backup.restoreMissingMedia", {
+              count: missing.length,
+              sample: missing.slice(0, 3).join(", "),
+            }),
+            10,
+          );
+        }
         notifySettled();
         return true;
       } catch (err: unknown) {

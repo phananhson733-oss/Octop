@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
 import shutil
 import tarfile
+import tempfile
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -199,9 +202,74 @@ def place_backup_file(paths: PathLayout, filename: str, src: Path) -> BackupFile
     try:
         src.replace(dest)
     except OSError:
-        shutil.copy2(src, dest)
+        # Other filesystem: copy beside the target first so a failed copy never
+        # leaves a half-written archive under a real backup name.
+        partial = dest.with_name(f".{dest.name}.partial")
+        try:
+            shutil.copy2(src, partial)
+            partial.replace(dest)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
         src.unlink(missing_ok=True)
     return backup_file_info(dest)
+
+
+_STAGING_PREFIX = ".staging-"
+_STALE_STAGING_SECONDS = 6 * 3600
+
+
+def backup_staging_dir(paths: PathLayout) -> tempfile.TemporaryDirectory[str]:
+    """Private temp dir inside ``backups_dir``: same disk, so placing is a rename."""
+    root = paths.ensure_backups_dir()
+    return tempfile.TemporaryDirectory(dir=root, prefix=_STAGING_PREFIX)
+
+
+def sweep_stale_staging(paths: PathLayout, *, max_age_seconds: int = _STALE_STAGING_SECONDS) -> int:
+    """Remove staging dirs and partial copies left by a killed process; return count."""
+    root = paths.backups_dir
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for entry in root.iterdir():
+        name = entry.name
+        if not (name.startswith(_STAGING_PREFIX) or name.endswith(".partial")):
+            continue
+        try:
+            # A running backup keeps writing inside its staging dir, which does
+            # not touch the dir's own mtime: look at the newest file under it.
+            newest = entry.stat().st_mtime
+            if entry.is_dir():
+                for child in entry.rglob("*"):
+                    newest = max(newest, child.stat().st_mtime)
+            if newest > cutoff:
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def verify_backup_archive(path: Path) -> None:
+    """Read the whole gzip stream (length + CRC) and require a manifest.
+
+    Raises ``OctopError`` when the archive is truncated or unreadable.
+    """
+    try:
+        with gzip.open(path, "rb") as fh:
+            while fh.read(8 * 1024 * 1024):
+                pass
+        with tarfile.open(path, mode="r:gz") as tf:
+            first = tf.next()
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        raise OctopError(ErrorCode.INTERNAL_ERROR, f"backup archive is unreadable: {exc}") from exc
+    if first is None or first.name != "manifest.json":
+        raise OctopError(ErrorCode.INTERNAL_ERROR, "backup archive has no manifest")
 
 
 def resolve_backup_path(paths: PathLayout, filename: str) -> Path:

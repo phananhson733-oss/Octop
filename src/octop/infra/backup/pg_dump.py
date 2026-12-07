@@ -12,6 +12,12 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from octop.infra.errors import ErrorCode, OctopError
 
+# LangGraph PostgresSaver state. ``checkpoint_blobs`` keeps every version of every
+# channel, so it grows with each agent step and dominates the control-plane DB.
+CHECKPOINT_TABLES = ("checkpoint_writes", "checkpoint_blobs", "checkpoints")
+# A restore that skipped checkpoint data must leave all of these live objects alone.
+CHECKPOINT_RESTORE_KEEP = (*CHECKPOINT_TABLES, "checkpoint_migrations")
+
 
 def _require_tool(name: str) -> str:
     path = shutil.which(name)
@@ -61,9 +67,55 @@ def dump_postgres(
         )
 
 
-def restore_postgres(conninfo: str, dump_file: Path) -> None:
+def filter_restore_toc(toc: str, keep_live_tables: Sequence[str]) -> str:
+    """Comment out ``pg_restore -l`` entries that touch *keep_live_tables*.
+
+    Covers the tables, their data, constraints, ACLs and comments (the table name
+    appears as a token) and their indexes (``INDEX <schema> <table>_…``).
+    ``pg_restore --clean -L`` then neither drops nor recreates those live objects.
+    """
+    names = set(keep_live_tables)
+    prefixes = tuple(f"{name}_" for name in keep_live_tables)
+    out: list[str] = []
+    for line in toc.splitlines():
+        head, sep, rest = line.partition(";")
+        tokens = rest.split()
+        skip = False
+        if sep and head.strip().isdigit() and len(tokens) > 3:
+            desc_and_tail = tokens[2:-1]  # drop tableoid/oid and the trailing owner
+            if any(tok in names for tok in desc_and_tail):
+                skip = True
+            elif desc_and_tail[:1] == ["INDEX"] and len(desc_and_tail) >= 3:
+                skip = desc_and_tail[2].startswith(prefixes)
+        out.append(f";{line}" if skip else line)
+    return "\n".join(out) + "\n"
+
+
+def restore_postgres(
+    conninfo: str,
+    dump_file: Path,
+    *,
+    keep_live_tables: Sequence[str] = (),
+) -> None:
     pg_restore = _require_tool("pg_restore")
     safe_conninfo, env = _client_connection(conninfo)
+    list_args: list[str] = []
+    if keep_live_tables:
+        listed = subprocess.run(
+            [pg_restore, "-l", str(dump_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        if listed.returncode != 0:
+            raise OctopError(
+                ErrorCode.INTERNAL_ERROR,
+                f"pg_restore -l failed: {listed.stderr.strip() or listed.stdout.strip()}",
+            )
+        toc_path = dump_file.with_name(dump_file.name + ".toc")
+        toc_path.write_text(filter_restore_toc(listed.stdout, keep_live_tables), encoding="utf-8")
+        list_args = ["-L", str(toc_path)]
     proc = subprocess.run(
         [
             pg_restore,
@@ -72,6 +124,7 @@ def restore_postgres(conninfo: str, dump_file: Path) -> None:
             "--no-owner",
             "--exit-on-error",
             "--single-transaction",
+            *list_args,
             "--dbname",
             safe_conninfo,
             str(dump_file),
