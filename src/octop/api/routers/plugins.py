@@ -16,6 +16,7 @@ from starlette.staticfiles import NotModifiedResponse
 
 from octop.api.common.agent import assert_agent_owner as _assert_agent_owner
 from octop.api.deps import current_user, get_server, require_permission
+from octop.infra.agents.plugins.actions import run_action
 from octop.infra.agents.plugins.manager import PluginManager
 from octop.infra.agents.plugins.plugin_tool_defaults import (
     agent_plugin_enabled,
@@ -373,6 +374,39 @@ async def get_plugin_ui_asset(
     if response.headers["etag"] in [tag.strip().removeprefix("W/") for tag in sent.split(",")]:
         return NotModifiedResponse(response.headers)
     return response
+
+
+class PluginActionBody(BaseModel):
+    args: dict[str, Any] = Field(
+        default_factory=dict, description="Arguments passed to the plugin action"
+    )
+
+
+@router.post(
+    "/{plugin_id}/actions/{action}",
+    summary="Run a plugin UI action as the signed-in user",
+)
+async def run_plugin_action(
+    plugin_id: str,
+    action: str,
+    body: PluginActionBody,
+    server: OctopServer = Depends(get_server),
+    _user: Any = Depends(current_user),
+) -> dict[str, Any]:
+    """Call ``UI_ACTIONS[action]`` from the plugin's entry module.
+
+    The plugin gets the verified caller (username, id, role) separately from
+    ``args``, so a page cannot act as someone else. Same role gate as the
+    plugin's UI files (``allowed_plugin_ui``); a disabled plugin answers 404.
+    Accounts confined by ``api_scope`` are refused by the middleware.
+    """
+    assert server.services is not None
+    await asyncio.get_running_loop().run_in_executor(
+        None, assert_plugin_ui_allowed, server.services.db, _user, plugin_id
+    )
+    if _plugin_manager(server).global_enabled_map().get(plugin_id) is False:
+        raise OctopError(ErrorCode.NOT_FOUND, f"plugin {plugin_id!r} is disabled")
+    return await run_action(plugin_id, action, _user, body.args)
 
 
 def _agent_row_and_config(
