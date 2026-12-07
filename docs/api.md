@@ -728,6 +728,7 @@ endpoint (public, mounted directly in `api/app.py`).
 | `POST` | `/plugins/reload` | admin (`plugins`) | reload plugins from disk into process |
 | `PATCH` | `/plugins/{id}` | admin (`plugins`) | enable/disable plugin (`{ "enabled": bool }`) |
 | `GET` | `/plugins/{id}/ui/{path}` | user | serve prebuilt plugin UI assets (`ui/dist/…`) |
+| `POST` | `/plugins/{id}/actions/{action}` | user (plugin UI grant) | run `UI_ACTIONS[action]` from the plugin's entry module as the signed-in user; body `{ "args": {…} }`, returns the action's dict; see `infra/agents/plugins/actions.py` |
 | `DELETE` | `/plugins/{id}` | admin (`plugins`) | uninstall plugin |
 
 ## Usage & admin

@@ -1,0 +1,6 @@
+id: ui-actions
+version: 0.1.0
+name: UI actions fixture
+description: Plugin page actions for tests
+kind: tool
+entry: main.py
