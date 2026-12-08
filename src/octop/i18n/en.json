@@ -743,7 +743,8 @@
   },
   "threads": {
     "fork_title_suffix": " (fork)",
-    "fork_default_title": "Forked chat"
+    "fork_default_title": "Forked chat",
+    "auto_resume_prompt": "[Automatic resume] The server restarted and cut off your previous reply before it finished. This message was sent automatically by the system; the user did not type it. Please finish the task you were working on: first check where the last step stopped, and do not redo steps that already completed."
   },
   "cron": {
     "history": {

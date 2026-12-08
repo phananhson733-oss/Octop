@@ -142,6 +142,11 @@ class Gateway:
             self._processor.hitl_coordinator.session_policies.replace_repo(repos.thread_repo)
 
     @property
+    def ws_channel(self) -> WebSocketChannel | None:
+        """The dashboard chat channel; ``None`` before boot and after shutdown."""
+        return self._ws_channel
+
+    @property
     def ws_hub(self) -> WebSocketHub:
         return self._ws_hub
 

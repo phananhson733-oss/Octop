@@ -36,6 +36,7 @@ from octop.infra.db.repos.usage import UsageRepo
 from octop.infra.db.repos.user_policies import UserPolicyRepo
 from octop.infra.db.repos.users import UserRepo
 from octop.infra.db.repos.voice_providers import VoiceProviderRepo
+from octop.infra.db.repos.web_turn_markers import WebTurnMarkerRepo
 from octop.infra.utils.paths import PathLayout
 
 
@@ -73,6 +74,7 @@ class RepoBundle:
     seo_google_repo: SeoGoogleRepo
     seo_rank_repo: SeoRankRepo
     seo_ai_repo: SeoAiRepo
+    web_turn_marker_repo: WebTurnMarkerRepo
 
     @classmethod
     def from_pool(cls, db: DatabasePool) -> RepoBundle:
@@ -108,6 +110,7 @@ class RepoBundle:
             seo_google_repo=SeoGoogleRepo(db),
             seo_rank_repo=SeoRankRepo(db),
             seo_ai_repo=SeoAiRepo(db),
+            web_turn_marker_repo=WebTurnMarkerRepo(db),
         )
 
 

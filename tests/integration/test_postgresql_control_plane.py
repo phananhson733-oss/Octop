@@ -340,3 +340,40 @@ def test_pg_knowledge_base_max_documents_schema_and_crud() -> None:
         assert fetched.max_documents == 200
     finally:
         pool.close()
+
+
+@requires_postgresql
+@pytest.mark.postgresql
+def test_pg_web_turn_markers_roundtrip() -> None:
+    """Fork-only running-turn table: schema re-applies cleanly and claims happen once."""
+    from octop.infra.db.migrate import run_migrations
+    from octop.infra.db.pool import PostgresPool
+    from octop.infra.db.repos.web_turn_markers import WebTurnMarker, WebTurnMarkerRepo
+
+    pool = PostgresPool(_conninfo())
+    try:
+        _reset_public_schema(pool)
+        run_migrations(pool)
+        run_migrations(pool)
+        repo = WebTurnMarkerRepo(pool)
+        marker = WebTurnMarker(
+            thread_id="t1",
+            turn_id="k1",
+            agent_id="a1",
+            user_id=1,
+            boot_id="old",
+            started_at=1_800_000_000,
+            seen_at=1_800_000_000,
+            metadata={"mcp_servers": ["飞书"]},
+        )
+        repo.upsert(marker)
+        repo.upsert(WebTurnMarker(**{**marker.__dict__, "thread_id": "t2", "boot_id": "new"}))
+        repo.heartbeat("old", ["t1"], 1_800_000_060)
+        [left] = repo.list_other_boots("new")
+        assert left.seen_at == 1_800_000_060
+        assert left.metadata == {"mcp_servers": ["飞书"]}
+        assert repo.claim(left) is True
+        assert repo.claim(left) is False
+        assert repo.delete_other_boots("nobody") == 1
+    finally:
+        pool.close()

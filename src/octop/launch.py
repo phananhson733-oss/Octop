@@ -8,6 +8,7 @@ import sys
 from contextlib import suppress
 from typing import Any
 
+from octop.infra.gateway.turn_resume import WebTurnResume
 from octop.infra.server import OctopServer
 from octop.infra.utils.accept_errors import coalesce_accept_errors
 
@@ -48,6 +49,20 @@ async def _cancel_background_task(task: asyncio.Task[None] | None) -> None:
     task.cancel()
     with suppress(asyncio.CancelledError):
         await task
+
+
+def _build_web_turn_resume(srv: OctopServer) -> WebTurnResume | None:
+    """Resume of dashboard turns a restart cut off; only this process may run it."""
+    if srv.services is None or srv.app_runtime is None:
+        return None
+    rt = srv.app_runtime
+    return WebTurnResume(
+        gateway=rt.gateway,
+        agent_manager=rt.agent_registry,
+        repo=srv.services.repos.web_turn_marker_repo,
+        user_repo=srv.services.user_repo,
+        window_minutes=srv.services.config.web_turn_resume_minutes,
+    )
 
 
 async def _serve(server: Any) -> None:
@@ -153,11 +168,17 @@ async def run_foreground(
     from octop.infra.agents.memory.slim_control import MemorySlimControl
 
     memory_control = MemorySlimControl(srv)
+    turn_resume = _build_web_turn_resume(srv)
     with coalesce_accept_errors(asyncio.get_running_loop()):
         try:
             await memory_control.start()
+            if turn_resume is not None:
+                turn_resume.start()
             await asyncio.gather(*(_serve(s) for s in servers))
         finally:
+            if turn_resume is not None:
+                # Before srv.stop() cancels the running turns, so their records stay.
+                await turn_resume.stop()
             await memory_control.close()
             await _cancel_background_task(bwrap_task)
             await srv.stop()
