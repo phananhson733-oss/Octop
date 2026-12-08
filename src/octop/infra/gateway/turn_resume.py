@@ -19,7 +19,11 @@ Restarting the web process kills the agent turns it is running; before this, the
   resumed again; the next turn the user starts clears the mark.
 
 A thread the user has already written to after the restart is left alone: the user's own turn
-replaced the row (one row per thread), and a thread with a turn running is skipped.
+replaced the row (one row per thread), and a thread with a turn running is skipped. The resume
+message also carries how many user turns the thread had started in this process when the resume
+was decided; if a user turn started on the thread after that (for example while MCP servers were
+loading, or because the user's message was queued first), the resume turn is dropped when the
+channel picks it up.
 
 Only ``launch.py`` starts this. CLI commands that boot an in-process server must not resume turns
 of the web process.
@@ -52,8 +56,19 @@ logger = logging.getLogger(__name__)
 
 # Inbound metadata flag on a turn this module started.
 AUTO_RESUME_META_KEY = "octop_auto_resume"
-# Per-connection or per-message keys that must not be replayed into the resumed turn.
-_DROP_META_KEYS = frozenset({"ws_connection_id", INBOUND_ATTACHMENTS_KEY, AUTO_RESUME_META_KEY})
+# On that turn: user turns the thread had started in this process when the resume was decided.
+AUTO_RESUME_USER_TURNS_KEY = "octop_auto_resume_user_turns"
+# Per-connection, per-message or per-user keys that must not be replayed into the resumed turn
+# (``user_is_admin`` is recomputed from the user's current role).
+_DROP_META_KEYS = frozenset(
+    {
+        "ws_connection_id",
+        INBOUND_ATTACHMENTS_KEY,
+        AUTO_RESUME_META_KEY,
+        AUTO_RESUME_USER_TURNS_KEY,
+        "user_is_admin",
+    }
+)
 HEARTBEAT_SECONDS = 60.0
 # Wait after boot before resuming, so dashboards can reconnect and the HTTP side is up.
 RESUME_DELAY_SECONDS = 15.0
@@ -102,22 +117,38 @@ class WebTurnTracker:
         self._boot_id = boot_id
         self._clock = clock
         self._live: dict[str, str] = {}
+        self._user_turns: dict[str, int] = {}
 
     @property
     def boot_id(self) -> str:
         return self._boot_id
+
+    def user_turns(self, thread_id: str) -> int:
+        """User (not automatic) turns started on *thread_id* in this process."""
+        return self._user_turns.get(thread_id, 0)
+
+    def superseded(self, message: InboundMessage, thread_id: str) -> bool:
+        """True for a resume turn whose thread got a user turn after the resume was decided."""
+        meta = message.metadata if isinstance(message.metadata, dict) else {}
+        if not meta.get(AUTO_RESUME_META_KEY):
+            return False
+        seen = meta.get(AUTO_RESUME_USER_TURNS_KEY)
+        return isinstance(seen, int) and self.user_turns(thread_id) != seen
 
     def live_thread_ids(self) -> list[str]:
         return list(self._live)
 
     async def turn_started(self, message: InboundMessage, thread_id: str) -> str | None:
         """Record a starting turn; returns the key :meth:`turn_ended` needs, or ``None``."""
+        meta = message.metadata if isinstance(message.metadata, dict) else {}
+        auto = bool(meta.get(AUTO_RESUME_META_KEY))
+        if not auto:
+            self._user_turns[thread_id] = self.user_turns(thread_id) + 1
         subject = message.channel_subject.subject_id if message.channel_subject else ""
         try:
             user_id = int(subject)
         except (TypeError, ValueError):
             return None
-        meta = message.metadata if isinstance(message.metadata, dict) else {}
         now = int(self._clock())
         marker = WebTurnMarker(
             thread_id=thread_id,
@@ -127,7 +158,7 @@ class WebTurnTracker:
             boot_id=self._boot_id,
             started_at=now,
             seen_at=now,
-            auto_resumed=bool(meta.get(AUTO_RESUME_META_KEY)),
+            auto_resumed=auto,
             metadata=saved_turn_metadata(meta),
         )
         try:
@@ -258,6 +289,8 @@ class WebTurnResume:
     async def _resume_one(self, marker: WebTurnMarker) -> str:
         gateway = self._gateway
         tid = marker.thread_id
+        # Before any await: a user turn on the thread from here on cancels this resume.
+        user_turns = self.tracker.user_turns(tid)
         row = gateway.thread_registry.get_thread(tid)
         if row is None or row.agent_id != marker.agent_id or row.user_id != marker.user_id:
             return "thread_gone"
@@ -302,7 +335,10 @@ class WebTurnResume:
                 "ws_connection_id": f"auto-resume-{uuid.uuid4().hex}",
                 "thread_id": tid,
                 "session_key": session_key,
+                # The user's current role, not the one saved with the interrupted turn.
+                "user_is_admin": str(getattr(user, "role", "")) == "admin",
                 AUTO_RESUME_META_KEY: True,
+                AUTO_RESUME_USER_TURNS_KEY: user_turns,
             }
         )
         inbound = InboundMessage(
@@ -320,6 +356,7 @@ class WebTurnResume:
 
 __all__ = [
     "AUTO_RESUME_META_KEY",
+    "AUTO_RESUME_USER_TURNS_KEY",
     "ResumeDecision",
     "WebTurnResume",
     "WebTurnTracker",

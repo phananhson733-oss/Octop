@@ -132,6 +132,13 @@ class WebSocketChannel(BaseChannel):
             await self._hub.push(conn_id, {"type": "done"})
             return
 
+        tracker = self._turn_tracker
+        if tracker is not None and tracker.superseded(message, thread_id):
+            # An automatic resume after a restart, but the user started a turn on the thread
+            # since it was decided: the user's own message wins.
+            logger.info("auto resume dropped: user turn came first thread=%s", thread_id)
+            return
+
         self._track_subject(message)
         # Per-turn routing copy: do not write thread_id onto the shared
         # ChannelSubject (keyed by user), or concurrent threads 串流 via _send_*.

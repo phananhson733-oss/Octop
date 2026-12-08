@@ -25,6 +25,7 @@ from octop.infra.gateway.process.message_keys import INBOUND_ATTACHMENTS_KEY
 from octop.infra.gateway.threads import ThreadRegistry
 from octop.infra.gateway.turn_resume import (
     AUTO_RESUME_META_KEY,
+    AUTO_RESUME_USER_TURNS_KEY,
     WebTurnResume,
     WebTurnTracker,
     plan_resumes,
@@ -88,6 +89,8 @@ def test_saved_turn_metadata_drops_connection_attachments_and_flag() -> None:
         "ws_connection_id": "c1",
         INBOUND_ATTACHMENTS_KEY: [{"path": "inbound/a.png"}],
         AUTO_RESUME_META_KEY: True,
+        AUTO_RESUME_USER_TURNS_KEY: 0,
+        "user_is_admin": True,
         "mcp_servers": ["feishu"],
         "skills": ["clip"],
         "thread_id": "t1",
@@ -325,6 +328,8 @@ class _FakeAgents:
 
 
 class _World:
+    resumer: WebTurnResume | None = None
+
     def __init__(self, db: SqlitePool) -> None:
         self.users = UserRepo(db)
         self.users.create(username="owner", password_hash="x", role="user")
@@ -352,7 +357,7 @@ class _World:
         )
 
     def resume(self, *, window_minutes: int = 10, boot_id: str = "new-boot") -> WebTurnResume:
-        return WebTurnResume(
+        self.resumer = WebTurnResume(
             gateway=self.gateway,  # type: ignore[arg-type]
             agent_manager=self.agents,
             repo=self.repo,
@@ -361,6 +366,7 @@ class _World:
             boot_id=boot_id,
             clock=lambda: NOW,
         )
+        return self.resumer
 
 
 @pytest.mark.asyncio
@@ -518,6 +524,86 @@ async def test_switched_off_records_nothing(db: SqlitePool) -> None:
     assert w.ws_channel._turn_tracker is None
     await resume.stop()
     assert w.channels.enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_resume_uses_current_role_not_saved_admin_flag(db: SqlitePool) -> None:
+    w = _World(db)
+    tid = await w.thread()
+    # Saved while the owner was an admin; the owner is a plain user now.
+    w.repo.upsert(_marker(tid, metadata={"user_is_admin": True, "thread_id": tid}))
+    await w.resume().resume_interrupted()
+    [(_, msg)] = w.channels.enqueued
+    assert msg.metadata["user_is_admin"] is False
+
+
+@pytest.mark.asyncio
+async def test_resume_for_admin_owner_keeps_admin(db: SqlitePool) -> None:
+    w = _World(db)
+    admin_id = w.users.create(username="boss", password_hash="x", role="admin")
+    tid = await w.thread(user_id=admin_id)
+    w.repo.upsert(_marker(tid, user_id=admin_id))
+    await w.resume().resume_interrupted()
+    [(_, msg)] = w.channels.enqueued
+    assert msg.metadata["user_is_admin"] is True
+
+
+async def _run_through_channel(w: _World, resume: WebTurnResume, msg: InboundMessage) -> Any:
+    processor = _GatedProcessor()
+    processor.gate.set()
+    channel = WebSocketChannel(processor, hub=w.hub)  # type: ignore[arg-type]
+    channel.set_turn_tracker(resume.tracker)
+    await channel.handle_inbound(msg)
+    return processor
+
+
+@pytest.mark.asyncio
+async def test_resume_dropped_when_user_turn_starts_while_mcp_loads(db: SqlitePool) -> None:
+    w = _World(db)
+    tid = await w.thread()
+    w.repo.upsert(_marker(tid, metadata={"mcp_servers": ["feishu"]}))
+    resume = w.resume()
+
+    async def user_writes_meanwhile(
+        agent_id: str, names: list[str], *, connector_user_id: int | None = None
+    ) -> list[str]:
+        await resume.tracker.turn_started(_inbound(tid), tid)
+        return []
+
+    w.agents.prepare_chat_mcp = user_writes_meanwhile  # type: ignore[method-assign]
+    assert await resume.resume_interrupted() == [tid]
+    [(_, msg)] = w.channels.enqueued
+    processor = await _run_through_channel(w, resume, msg)
+    assert processor.messages == []
+    # The user's own turn keeps its row; the dropped resume wrote none.
+    [row] = w.repo.list_other_boots("someone-else")
+    assert row.auto_resumed is False
+
+
+@pytest.mark.asyncio
+async def test_resume_dropped_when_user_message_was_queued_first(db: SqlitePool) -> None:
+    w = _World(db)
+    tid = await w.thread()
+    w.repo.upsert(_marker(tid))
+    resume = w.resume()
+    assert await resume.resume_interrupted() == [tid]
+    [(_, msg)] = w.channels.enqueued
+    # The user's message was ahead in the queue and ran first.
+    await _run_through_channel(w, resume, _inbound(tid))
+    processor = await _run_through_channel(w, resume, msg)
+    assert processor.messages == []
+
+
+@pytest.mark.asyncio
+async def test_resume_runs_when_nobody_wrote_meanwhile(db: SqlitePool) -> None:
+    w = _World(db)
+    tid = await w.thread()
+    w.repo.upsert(_marker(tid))
+    resume = w.resume()
+    await resume.resume_interrupted()
+    [(_, msg)] = w.channels.enqueued
+    processor = await _run_through_channel(w, resume, msg)
+    assert [m.text for m in processor.messages] == [msg.text]
 
 
 # --- config -----------------------------------------------------------------------------------
