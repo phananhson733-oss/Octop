@@ -1642,6 +1642,18 @@ def _ensure_bridge_connections_schema(db: DatabasePool) -> None:
         )
 
 
+def _ensure_web_turn_markers_schema(db: DatabasePool) -> None:
+    """Create the fork-only running-turn table (see ``web_turn_markers.sql``), no number taken."""
+    suffix = ".pg.sql" if db.dialect == "postgresql" else ".sql"
+    sql = (_MIGRATIONS_DIR / f"web_turn_markers{suffix}").read_text(encoding="utf-8")
+    if db.dialect == "postgresql":
+        with db.connect() as conn, conn.transaction():
+            _apply_postgresql_migration(conn, sql)
+    else:
+        with db.connect() as conn:
+            conn.executescript(sql)
+
+
 def _ensure_seo_schema(db: DatabasePool) -> None:
     """Create the fork-only SEO tables without taking a migration number.
 
@@ -2148,5 +2160,6 @@ def run_migrations(db: DatabasePool) -> None:
     _ensure_user_role_schema(db)
     _ensure_bridge_connections_schema(db)
     _ensure_seo_schema(db)
+    _ensure_web_turn_markers_schema(db)
     _grant_default_nav_permissions(db)
     _grant_personalization_tab_permissions(db)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from octop_gateway.channel import BaseChannel, MessageProcessor
 from octop_gateway.constraints import ChannelConstraints
@@ -31,6 +31,9 @@ from octop.infra.gateway.threads import ThreadRegistry
 from octop.infra.gateway.ws.ws_hub import WebSocketHub
 from octop.infra.utils.locale import resolve_locale
 
+if TYPE_CHECKING:
+    from octop.infra.gateway.turn_resume import WebTurnTracker
+
 logger = logging.getLogger(__name__)
 
 WS_CHANNEL_ID = "octop-dashboard"
@@ -52,6 +55,15 @@ class WebSocketChannel(BaseChannel):
         super().__init__(processor, channel_id=channel_id, debounce_seconds=0.0)
         self._hub = hub
         self._steer = steer or SteerCoordinator()
+        self._turn_tracker: WebTurnTracker | None = None
+
+    def set_turn_tracker(self, tracker: WebTurnTracker | None) -> None:
+        """Record running turns for restart resume (``octop run`` only); ``None`` detaches.
+
+        Detaching before shutdown cancels the turns leaves their records in place, which is
+        how the next process knows what a restart cut off.
+        """
+        self._turn_tracker = tracker
 
     def _default_constraints(self) -> ChannelConstraints:
         return ChannelConstraints(
@@ -165,7 +177,10 @@ class WebSocketChannel(BaseChannel):
         self._hub.mark_turn_active(thread_id)
         failed = False
         stream = None
+        turn_key: str | None = None
         try:
+            if self._turn_tracker is not None:
+                turn_key = await self._turn_tracker.turn_started(message, thread_id)
             await self._hub.push_to_thread(
                 thread_id,
                 {
@@ -308,6 +323,11 @@ class WebSocketChannel(BaseChannel):
         finally:
             discarded = self._steer.end_turn(thread_id, failed=failed)
             self._hub.mark_turn_idle(thread_id)
+            # Read the tracker now, not at turn start: shutdown detaches it first so a
+            # turn cancelled by the stop keeps its record for the next process.
+            tracker = self._turn_tracker
+            if tracker is not None and turn_key is not None:
+                await tracker.turn_ended(thread_id, turn_key)
             if stream is not None:
                 await close_event_stream(stream)
             if discarded is not None:

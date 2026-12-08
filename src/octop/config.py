@@ -20,6 +20,9 @@ DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES = 30
 DEFAULT_CHANNEL_WORKERS = 4
 # Days an uploaded audio/video chat attachment stays in ``inbound/``; 0 keeps them.
 DEFAULT_INBOUND_MEDIA_RETENTION_DAYS = 7
+# `octop run` continues dashboard chat turns a restart cut off when the old process was
+# seen running them at most this many minutes ago; 0 turns the automatic resume off.
+DEFAULT_WEB_TURN_RESUME_MINUTES = 10
 
 _VALID_DRIVERS = frozenset({"sqlite", "postgresql"})
 
@@ -152,6 +155,7 @@ class OctopConfig:
     # empty keeps Codex agents failing with the provider's 429.
     codex_fallback_model: str = ""
     channel_workers: int = DEFAULT_CHANNEL_WORKERS
+    web_turn_resume_minutes: int = DEFAULT_WEB_TURN_RESUME_MINUTES
 
     @property
     def max_upload_bytes(self) -> int:
@@ -531,6 +535,12 @@ def load_config(path: Path) -> OctopConfig:
                 )
             ),
         )
+    if v := os.environ.get("OCTOP_WEB_TURN_RESUME_MINUTES"):
+        merged["web_turn_resume_minutes"] = _coerce_int(
+            "OCTOP_WEB_TURN_RESUME_MINUTES",
+            v,
+            int(merged.get("web_turn_resume_minutes", DEFAULT_WEB_TURN_RESUME_MINUTES)),
+        )
     if v := os.environ.get("OCTOP_INBOUND_MEDIA_RETENTION_DAYS"):
         merged["inbound_media_retention_days"] = _coerce_int(
             "OCTOP_INBOUND_MEDIA_RETENTION_DAYS",
@@ -659,6 +669,10 @@ def load_config(path: Path) -> OctopConfig:
                     DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES,
                 )
             ),
+        ),
+        web_turn_resume_minutes=max(
+            0,
+            int(merged.get("web_turn_resume_minutes", DEFAULT_WEB_TURN_RESUME_MINUTES)),
         ),
         inbound_media_retention_days=max(
             0,

@@ -743,7 +743,8 @@
   },
   "threads": {
     "fork_title_suffix": "（分叉）",
-    "fork_default_title": "分叉对话"
+    "fork_default_title": "分叉对话",
+    "auto_resume_prompt": "【系统自动续跑】服务刚才重启，打断了你上一轮还没做完的回复。这条消息是系统自动发的，不是用户本人输入的。请接着把刚才的任务做完：先看清上一步做到哪了，已经完成的步骤不要重做。"
   },
   "cron": {
     "history": {
