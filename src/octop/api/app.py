@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import mimetypes
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,68 @@ class _RouterMount:
 
 _NO_CACHE_DASHBOARD_NAMES = frozenset({"sw.js", "manifest.json", "index.html"})
 
+# Build emits ``path.br`` / ``path.gz`` beside these. Negotiation never
+# compresses on the request path.
+_PRECOMPRESSED_BY_ENCODING = {"br": ".br", "gzip": ".gz"}
+_COMPRESSIBLE_SUFFIXES = frozenset({".js", ".mjs", ".css", ".html", ".svg", ".json"})
+
+
+def accepted_content_encodings(header: str) -> list[str]:
+    """``br`` and ``gzip`` the client accepts, best first.
+
+    Equal quality prefers brotli. ``q=0`` refuses that encoding.
+    """
+    ranked: list[tuple[float, int, int, str]] = []
+    for index, part in enumerate(header.split(",")):
+        piece = part.strip().lower()
+        if not piece:
+            continue
+        name, _, params = piece.partition(";")
+        name = name.strip()
+        if name not in _PRECOMPRESSED_BY_ENCODING:
+            continue
+        quality = 1.0
+        for param in params.split(";"):
+            key, separator, value = param.strip().partition("=")
+            if separator and key.strip() == "q":
+                try:
+                    quality = float(value.strip())
+                except ValueError:
+                    quality = 0.0
+        if quality <= 0:
+            continue
+        brotli_bias = 1 if name == "br" else 0
+        ranked.append((quality, brotli_bias, -index, name))
+    ranked.sort(reverse=True)
+    chosen: list[str] = []
+    for _, _, _, name in ranked:
+        if name not in chosen:
+            chosen.append(name)
+    return chosen
+
+
+def is_precompressed_sidecar(full_path: str) -> bool:
+    """True for a build-time ``.br`` / ``.gz`` sibling, which is not its own URL."""
+    outer = Path(Path(full_path).name.lower())
+    if outer.suffix not in _PRECOMPRESSED_BY_ENCODING.values():
+        return False
+    return Path(outer.stem).suffix in _COMPRESSIBLE_SUFFIXES
+
+
+def negotiated_dashboard_file(path: Path, accept_encoding: str) -> tuple[Path, str | None]:
+    """Return a precompressed sibling when the client accepts it and the file exists."""
+    if path.suffix.lower() not in _COMPRESSIBLE_SUFFIXES:
+        return path, None
+    for encoding in accepted_content_encodings(accept_encoding):
+        variant = Path(f"{path}{_PRECOMPRESSED_BY_ENCODING[encoding]}")
+        if variant.is_file():
+            return variant, encoding
+    return path, None
+
+
+def _has_precompressed_sibling(path: Path) -> bool:
+    return any(Path(f"{path}{suffix}").is_file() for suffix in _PRECOMPRESSED_BY_ENCODING.values())
+
 
 def dashboard_cache_control(full_path: str) -> str | None:
     """Cache-Control for a dashboard SPA path, or ``None`` to leave unset."""
@@ -41,11 +104,43 @@ def dashboard_cache_control(full_path: str) -> str | None:
     # Vite emits content-hashed files under assets/ — safe to pin forever.
     if full_path.startswith("assets/"):
         return "public, max-age=31536000, immutable"
+    # monaco-editor's min/vs tree is copied unhashed. Revalidate so an upgrade
+    # does not keep an editor.main.js that points at removed worker names.
+    if full_path.startswith("monaco/"):
+        return "no-cache"
+    if full_path.startswith(("experts/avatars/", "fonts/")):
+        return "public, max-age=86400"
     return None
 
 
-def _dashboard_response(path: Path, full_path: str) -> FileResponse:
-    response = FileResponse(path)
+def _asset_media_type(path: Path) -> str | None:
+    """MIME type of the original asset, not its compressed sibling.
+
+    ``.js`` is ``text/javascript`` on every platform. Windows registers it as
+    ``application/javascript``, and ``mimetypes.guess_type`` follows that map.
+    """
+    if path.suffix.lower() in {".js", ".mjs"}:
+        return "text/javascript"
+    return mimetypes.guess_type(str(path))[0]
+
+
+def _dashboard_response(
+    path: Path,
+    full_path: str,
+    accept_encoding: str = "",
+) -> FileResponse:
+    send_path, encoding = negotiated_dashboard_file(path, accept_encoding)
+    headers: dict[str, str] = {}
+    media_type: str | None = None
+    if encoding is not None:
+        headers["Content-Encoding"] = encoding
+        # Range would slice the compressed body. Module scripts are fetched whole.
+        headers["Accept-Ranges"] = "none"
+        # The bytes are the sidecar, but the type is the original asset.
+        media_type = _asset_media_type(path)
+    if encoding is not None or _has_precompressed_sibling(path):
+        headers["Vary"] = "Accept-Encoding"
+    response = FileResponse(send_path, media_type=media_type, headers=headers)
     cache_control = dashboard_cache_control(full_path)
     if cache_control is not None:
         response.headers["Cache-Control"] = cache_control
@@ -53,20 +148,29 @@ def _dashboard_response(path: Path, full_path: str) -> FileResponse:
 
 
 def is_dashboard_asset_path(full_path: str) -> bool:
-    """True for hashed build artifacts that must 404 instead of falling back."""
-    return full_path.startswith("assets/")
+    """True for build artifacts that must 404 instead of falling back to the SPA.
+
+    ``/assets/*`` are content-hashed scripts. ``/monaco/*`` is the vendored
+    editor tree. Returning ``index.html`` for either makes the browser treat
+    HTML as a script or worker.
+    """
+    return full_path.startswith(("assets/", "monaco/"))
 
 
-def _dashboard_fallback(index_file: Path, full_path: str) -> FileResponse:
+def _dashboard_fallback(
+    index_file: Path,
+    full_path: str,
+    accept_encoding: str = "",
+) -> FileResponse:
     """Serve the SPA shell for routes; 404 for a missing hashed asset.
 
     Answering ``/assets/index.<old-hash>.js`` with ``index.html`` makes the
     browser reject HTML as a module script ("not a valid JavaScript MIME
     type"), which hides the real cause — a stale shell after an upgrade.
     """
-    if is_dashboard_asset_path(full_path):
+    if is_dashboard_asset_path(full_path) or is_precompressed_sidecar(full_path):
         raise HTTPException(status_code=404, detail="Not Found")
-    return _dashboard_response(index_file, "")
+    return _dashboard_response(index_file, "", accept_encoding)
 
 
 def _mount_routers(app: FastAPI, mounts: Sequence[_RouterMount]) -> None:
@@ -115,6 +219,10 @@ def build_app(server: OctopServer) -> FastAPI:
     )
     configure_openapi(app)
     app.state.octop_server = server
+    # The octop_api agent tool calls this app in-process as the conversation's user.
+    from octop.infra.agents.octop_api import bind_loopback_app
+
+    bind_loopback_app(app)
     _install_exception_handlers(app)
 
     if cfg and cfg.cors_origins:
@@ -163,8 +271,11 @@ def build_app(server: OctopServer) -> FastAPI:
         agent_mcp,
         agent_tools,
         agents,
+        app_config,
         auth,
+        auth_device,
         auth_ldap,
+        auth_mfa,
         auth_oauth,
         auth_oidc,
         backup,
@@ -172,20 +283,26 @@ def build_app(server: OctopServer) -> FastAPI:
         browser,
         channels,
         chat,
+        cloud,
+        codex_memory_review,
         connectors,
         cron,
         desktop,
         envs,
         experts,
+        file_checkpoints,
         health,
         i18n,
         internal_mcp,
         invites,
         knowledge_bases,
+        managed,
         mbti,
         media_generation,
         memory,
+        memory_mcp,
         memory_portable,
+        memory_sharing,
         memory_storage,
         mobile,
         ollama_models,
@@ -207,16 +324,20 @@ def build_app(server: OctopServer) -> FastAPI:
         subagents,
         teams,
         terminal,
+        text_assist,
         update,
         uploads,
         usage,
+        user_groups,
         user_roles,
         users,
         voice,
         workspace,
+        workspace_git,
     )
     from octop.api.routers.decision import router as decision_router
     from octop.api.routers.filesystem import router as filesystem_router
+    from octop.api.routers.memory_defaults import router as memory_defaults_router
     from octop.api.routers.observability import router as observability_router
     from octop.api.routers.providers import admin_router as admin_providers_router
     from octop.api.routers.security import router as security_router
@@ -230,6 +351,8 @@ def build_app(server: OctopServer) -> FastAPI:
         [
             _RouterMount(setup.router, "/api", ["setup"]),
             _RouterMount(auth.router, "/api/auth", ["auth"]),
+            _RouterMount(auth_mfa.router, "/api/auth", ["auth"]),
+            _RouterMount(auth_device.router, "/api/auth", ["auth"]),
             _RouterMount(auth_oidc.router, "/api/auth", ["auth"]),
             _RouterMount(auth_oauth.router, "/api/auth", ["auth"]),
             _RouterMount(auth_ldap.router, "/api/auth", ["auth"]),
@@ -239,6 +362,7 @@ def build_app(server: OctopServer) -> FastAPI:
             _RouterMount(health.router, "/api/health", ["health"]),
             _RouterMount(invites.admin_router, "/api/users/invites", ["users"]),
             _RouterMount(user_roles.router, "/api/users/roles", ["users"]),
+            _RouterMount(user_groups.router, "/api/user-groups", ["users"]),
             _RouterMount(users.router, "/api/users", ["users"]),
             _RouterMount(agents.router, "/api/agents", ["agents"]),
             _RouterMount(agent_tools.router, "/api", ["agents"]),
@@ -251,9 +375,11 @@ def build_app(server: OctopServer) -> FastAPI:
             _RouterMount(knowledge_bases.router, "/api", ["knowledge"]),
             _RouterMount(internal_mcp.router, "/api", ["internal-mcp"]),
             _RouterMount(channels.router, "/api", ["channels"]),
+            _RouterMount(cloud.router, "/api/cloud", ["cloud"]),
             _RouterMount(cron.router, "/api", ["cron"]),
             _RouterMount(settings.router, "/api", ["settings"]),
             _RouterMount(decision_router, "/api", ["settings"]),
+            _RouterMount(memory_defaults_router, "/api", ["settings"]),
             _RouterMount(envs.router, "/api", ["envs"]),
             _RouterMount(search.router, "/api", ["search"]),
             _RouterMount(seo.router, "/api/seo", ["seo"]),
@@ -264,6 +390,7 @@ def build_app(server: OctopServer) -> FastAPI:
             _RouterMount(providers.router, "/api/providers", ["providers"]),
             _RouterMount(voice.router, "/api/voice", ["voice"]),
             _RouterMount(admin.router, "/api/admin", ["admin"]),
+            _RouterMount(app_config.router, "/api", ["admin"]),
             _RouterMount(backup.router, "/api/admin", ["admin"]),
             _RouterMount(admin_providers_router, "/api/admin/providers", ["admin"]),
             _RouterMount(admin_voice_router, "/api/admin/voice/providers", ["admin"]),
@@ -283,9 +410,16 @@ def build_app(server: OctopServer) -> FastAPI:
             _RouterMount(mbti.router, "/api", ["mbti"]),
             _RouterMount(experts.router, "/api", ["experts"]),
             _RouterMount(teams.router, "/api", ["teams"]),
+            _RouterMount(managed.router, "/api", ["agents"]),
+            _RouterMount(text_assist.router, "/api", ["text-assist"]),
             _RouterMount(workspace.router, "/api", ["workspace"]),
+            _RouterMount(workspace_git.router, "/api", ["git"]),
+            _RouterMount(file_checkpoints.router, "/api", ["git"]),
             _RouterMount(agent_files.router, "/api", ["agent_files"]),
             _RouterMount(memory.router, "/api", ["memory"]),
+            _RouterMount(memory_sharing.router, "/api", ["memory"]),
+            _RouterMount(codex_memory_review.router, "/api", ["memory"]),
+            _RouterMount(memory_mcp.router, "/api", ["memory"]),
             _RouterMount(memory_portable.router, "/api", ["memory"]),
             _RouterMount(memory_storage.router, "/api", ["memory"]),
             _RouterMount(proactive_care.router, "/api", ["proactive-care"]),
@@ -313,6 +447,14 @@ def build_app(server: OctopServer) -> FastAPI:
             ],
         )
 
+    # Before the dashboard catch-all so extension routes and static mounts win.
+    from octop.infra.extensions import extension_hooks
+
+    for _name, configure in extension_hooks("configure_app"):
+        configure(app, server)
+
+    # 记忆 MCP 服务在独立的 octop-memory 服务里；Octop 只提供管理代理与专家绑定。
+
     if enable_api_docs:
 
         @app.get("/api/docs", include_in_schema=False)
@@ -328,8 +470,14 @@ def build_app(server: OctopServer) -> FastAPI:
         if index_file.exists():
 
             @app.get("/{full_path:path}", include_in_schema=False)
-            async def spa_fallback(full_path: str) -> FileResponse:
+            async def spa_fallback(request: Request, full_path: str) -> FileResponse:
                 if full_path.startswith(("api/", "ws/")):
+                    raise HTTPException(status_code=404, detail="Not Found")
+
+                accept_encoding = request.headers.get("accept-encoding", "")
+                # Sidecars are selected by negotiation. A direct ``.js.br`` URL
+                # would execute compressed bytes as a script.
+                if is_precompressed_sidecar(full_path):
                     raise HTTPException(status_code=404, detail="Not Found")
 
                 if full_path:
@@ -337,14 +485,14 @@ def build_app(server: OctopServer) -> FastAPI:
                     # Reject absolute paths and parent-dir references before
                     # joining, so user input never drives a path expression.
                     if raw_path.is_absolute() or ".." in raw_path.parts:
-                        return _dashboard_fallback(index_file, full_path)
+                        return _dashboard_fallback(index_file, full_path, accept_encoding)
                     candidate = (dashboard_dir / Path(*raw_path.parts)).resolve()
                     try:
                         candidate.relative_to(dashboard_dir.resolve())
                     except ValueError:
-                        return _dashboard_fallback(index_file, full_path)
+                        return _dashboard_fallback(index_file, full_path, accept_encoding)
                     if candidate.is_file():
-                        return _dashboard_response(candidate, full_path)
-                return _dashboard_fallback(index_file, full_path)
+                        return _dashboard_response(candidate, full_path, accept_encoding)
+                return _dashboard_fallback(index_file, full_path, accept_encoding)
 
     return app

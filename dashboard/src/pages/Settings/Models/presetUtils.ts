@@ -16,6 +16,7 @@ const PRESET_GROUP_ORDER = [
   "aliyun",
   "volcengine",
   "zhipu",
+  "iflytek",
 ] as const;
 
 function comparePresetGroups(a: PresetGroup, b: PresetGroup): number {
@@ -46,6 +47,7 @@ const VARIANT_LABELS: Record<string, string> = {
   token_plan_intl: "Token (Intl)",
   hy_token_plan: "Hy Token Plan",
   hai: "HAI",
+  embedding: "Embedding",
   china: "China",
   international: "International",
   zen_compatible: "Zen · Compatible",
@@ -65,11 +67,28 @@ export function presetLogoId(preset: ProviderPreset): string {
   return preset.logo_id || preset.id;
 }
 
+/** Older embedding preset display names before the "Embeddings" suffix was dropped. */
+const LEGACY_PRESET_NAMES: Record<string, string[]> = {
+  "siliconflow-embedding-cn": ["SiliconFlow Embeddings"],
+  "dashscope-embedding": ["DashScope Embeddings"],
+};
+
+// OAuth callbacks always upsert this exact provider name, including legacy rows.
+export const CODEX_PROVIDER_NAME = "openai-codex";
+
 export function findConfiguredProvider(
   preset: ProviderPreset,
   providers: ProviderRow[],
 ): ProviderRow | undefined {
-  return providers.find((p) => p.name === preset.name || p.name === preset.id);
+  if (preset.id === CODEX_PROVIDER_NAME) {
+    return providers.find((p) => p.name === CODEX_PROVIDER_NAME);
+  }
+  const aliases = new Set([
+    preset.name,
+    preset.id,
+    ...(LEGACY_PRESET_NAMES[preset.id] ?? []),
+  ]);
+  return providers.find((p) => aliases.has(p.name));
 }
 
 export function groupPresets(presets: ProviderPreset[]): {
@@ -98,7 +117,7 @@ export function groupPresets(presets: ProviderPreset[]): {
 
   const grouped: PresetGroup[] = [];
   for (const group of groupMap.values()) {
-    if (group.presets.length >= 2) {
+    if (group.presets.length >= 2 || group.groupKey === "iflytek") {
       grouped.push(group);
     } else {
       ungrouped.push(...group.presets);
@@ -115,7 +134,9 @@ export function isPresetProvider(
   presets: ProviderPreset[],
 ): boolean {
   return presets.some(
-    (preset) => provider.name === preset.name || provider.name === preset.id,
+    (preset) =>
+      provider.name === preset.id ||
+      (preset.id !== CODEX_PROVIDER_NAME && provider.name === preset.name),
   );
 }
 
@@ -128,7 +149,7 @@ export function isLocalPreset(preset: ProviderPreset): boolean {
 /** Presets / groups hidden behind "更多模型提供商" on admin Models (and setup). */
 const OVERSEAS_PRESET_IDS = new Set([
   "openai",
-  "openai-codex",
+  CODEX_PROVIDER_NAME,
   "anthropic",
   "gemini",
   "groq",
@@ -199,10 +220,27 @@ function providerNameKey(name: string | null | undefined): string {
 export function isOnnxProviderRow(provider: {
   name: string;
   api_key?: string | null;
+  purpose?: string | null;
 }): boolean {
   if (localPresetApiKey(provider) === "onnx") return true;
   const n = providerNameKey(provider.name);
   return n === "onnx" || n === "onnx (local)";
+}
+
+/** Providers managed exclusively on the embedding Models tab. */
+export function isEmbeddingLaneProvider(provider: {
+  name: string;
+  api_key?: string | null;
+  purpose?: string | null;
+  models?: { embedding?: boolean; task?: string }[];
+}): boolean {
+  if (isOnnxProviderRow(provider)) return true;
+  if (provider.purpose === "embedding") return true;
+  const models = provider.models ?? [];
+  if (models.length === 0) return false;
+  return models.every(
+    (model) => model.embedding === true || model.task === "embedding",
+  );
 }
 
 /** URL hint for Ollama management UI — not used for delete protection. */

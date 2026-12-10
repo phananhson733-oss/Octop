@@ -40,9 +40,21 @@ class UserPolicyRepo:
     def __init__(self, db: DatabasePool) -> None:
         self._db = db
 
-    def get(self, user_id: int, name: str) -> UserPolicyRow | None:
-        with self._db.connect() as conn:
+    def get(
+        self,
+        user_id: int,
+        name: str,
+        *,
+        conn: Any | None = None,
+    ) -> UserPolicyRow | None:
+        if conn is not None:
             row = conn.execute(
+                "SELECT * FROM user_policies WHERE user_id = ? AND name = ?",
+                (user_id, name),
+            ).fetchone()
+            return UserPolicyRow.from_row(row) if row is not None else None
+        with self._db.connect() as local_conn:
+            row = local_conn.execute(
                 "SELECT * FROM user_policies WHERE user_id = ? AND name = ?",
                 (user_id, name),
             ).fetchone()
@@ -91,20 +103,13 @@ class UserPolicyRepo:
     def set(self, user_id: int, name: str, value: str | None) -> None:
         self.merge(user_id, {name: value})
 
-    def merge(self, user_id: int, updates: Mapping[str, str | None]) -> None:
-        if not updates:
-            return
-        with self._db.transaction() as conn:
-            # Lock the user row first, as every other policy write does: inserting a missing
-            # policy row checks that row's key and would otherwise wait on them (PostgreSQL).
-            if self._db.dialect == "postgresql":
-                conn.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (user_id,))
-            self.merge_in_transaction(conn, user_id, updates)
-
-    def merge_in_transaction(
-        self, conn: Any, user_id: int, updates: Mapping[str, str | None]
+    def _merge_on_conn(
+        self,
+        conn: Any,
+        user_id: int,
+        updates: Mapping[str, str | None],
+        ts: int,
     ) -> None:
-        ts = now_ts()
         for name, value in updates.items():
             if value is None:
                 conn.execute(
@@ -129,6 +134,32 @@ class UserPolicyRepo:
                 """,
                 (new_ulid(), user_id, name, value, ts, ts),
             )
+
+    def merge(
+        self,
+        user_id: int,
+        updates: Mapping[str, str | None],
+        *,
+        conn: Any | None = None,
+    ) -> None:
+        if not updates:
+            return
+        ts = now_ts()
+        if conn is not None:
+            self._merge_on_conn(conn, user_id, updates, ts)
+            return
+        with self._db.transaction() as local_conn:
+            # Lock the user row first, as every other policy write does: inserting a missing
+            # policy row checks that row's key and would otherwise wait on them (PostgreSQL).
+            if self._db.dialect == "postgresql":
+                local_conn.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (user_id,))
+            self._merge_on_conn(local_conn, user_id, updates, ts)
+
+    def merge_in_transaction(
+        self, conn: Any, user_id: int, updates: Mapping[str, str | None]
+    ) -> None:
+        """Write ``updates`` on the caller's transaction (which already holds the user row)."""
+        self._merge_on_conn(conn, user_id, updates, now_ts())
 
 
 def _enabled_values(rows: list[UserPolicyRow]) -> dict[str, str]:

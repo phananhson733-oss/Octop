@@ -24,6 +24,8 @@ export interface TokenChunk {
   team_live?: boolean;
   /** Host wrap-up after members finish — start a new bubble, do not continue dispatch. */
   team_wrapup?: boolean;
+  /** Server turn. Chunks from another turn must not join this bubble. */
+  turn_id?: string;
 }
 
 export interface ReasoningChunk {
@@ -31,6 +33,8 @@ export interface ReasoningChunk {
   content: string;
   /** Team-room speaker when this reasoning was fanned in from another agent. */
   agent_id?: string;
+  /** Server turn. A new id starts a new thinking block. */
+  turn_id?: string;
 }
 
 export interface ToolCallChunk {
@@ -93,16 +97,21 @@ export interface DoneChunk {
   team_wrapup?: boolean;
   /** Member approval was accepted; the answer continues on the room socket. */
   team_member_continuing?: boolean;
+  cron_continuing?: boolean;
   /** Resume stopped on another approval. Do not flush the local queue. */
   hitl_paused?: boolean;
   conversation_mode?: "ask" | "plan" | "craft";
   pending_plan_path?: string | null;
+  /** Server wall time for this turn, milliseconds. */
+  duration_ms?: number;
 }
 
 export interface ErrorChunk {
   type: "error";
   message: string;
   error_code?: string;
+  /** Structured context for some codes, e.g. connectors awaiting authorization. */
+  error_details?: Record<string, unknown>;
   agent_id?: string;
 }
 
@@ -193,12 +202,14 @@ export function parseHarnessChunk(line: string): HarnessChunk | null {
         team_snapshot: obj.team_snapshot === true,
         team_live: obj.team_live === true,
         team_wrapup: obj.team_wrapup === true,
+        turn_id: optionalTurnId(obj),
       };
     case "reasoning":
       return {
         type: "reasoning",
         content: typeof obj.content === "string" ? obj.content : "",
         agent_id: agentId,
+        turn_id: optionalTurnId(obj),
       };
     case "usage":
       return {
@@ -252,6 +263,9 @@ export function parseHarnessChunk(line: string): HarnessChunk | null {
         ...(obj.team_member_continuing === true
           ? { team_member_continuing: true as const }
           : {}),
+        ...(obj.cron_continuing === true
+          ? { cron_continuing: true as const }
+          : {}),
         ...(obj.hitl_paused === true ? { hitl_paused: true as const } : {}),
         conversation_mode:
           obj.conversation_mode === "ask" ||
@@ -264,6 +278,12 @@ export function parseHarnessChunk(line: string): HarnessChunk | null {
             ? obj.pending_plan_path
             : obj.pending_plan_path === null
             ? null
+            : undefined,
+        duration_ms:
+          typeof obj.duration_ms === "number" &&
+          Number.isFinite(obj.duration_ms) &&
+          obj.duration_ms >= 0
+            ? obj.duration_ms
             : undefined,
       };
     case "error":
@@ -327,6 +347,13 @@ export function streamSpeakerId(
 ): string | undefined {
   if (!chunk || typeof chunk !== "object") return undefined;
   return optionalAgentId(chunk as Record<string, unknown>);
+}
+
+function optionalTurnId(obj: Record<string, unknown>): string | undefined {
+  const raw = obj.turn_id;
+  if (typeof raw !== "string") return undefined;
+  const value = raw.trim();
+  return value || undefined;
 }
 
 function optionalAgentId(obj: Record<string, unknown>): string | undefined {

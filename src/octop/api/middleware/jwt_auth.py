@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 
 from octop.api.deps import (
     ACCESS_TOKEN_RESPONSE_HEADER,
+    enforce_agent_token_boundary,
     extract_raw_token,
     is_jwt_exempt_path,
     maybe_sliding_renew_token,
@@ -26,6 +27,7 @@ from octop.api.deps import (
 )
 from octop.api.middleware.api_scope import WebSocketScopeGuard, forbidden, scope_allows, scope_of
 from octop.infra.errors import OctopError
+from octop.infra.utils.locale import resolve_request_locale
 
 _INSTALL_ATTR = "_octop_jwt_auth_installed"
 logger = logging.getLogger(__name__)
@@ -45,6 +47,11 @@ def install(app: Any, server: Any) -> None:
         # The path the router matches. ``request.url.path`` re-parses it, so an
         # encoded ``?`` or ``#`` would cut it short of what is routed.
         path = request.scope["path"]
+        try:
+            enforce_agent_token_boundary(request, server)
+        except OctopError as exc:
+            locale = resolve_request_locale(request)
+            return JSONResponse(status_code=exc.status, content=exc.to_envelope(locale=locale))
         if not path.startswith("/api/") or is_jwt_exempt_path(path):
             return await call_next(request)
 
@@ -56,8 +63,10 @@ def install(app: Any, server: Any) -> None:
             if not raw:
                 from octop.infra.errors import ErrorCode
 
-                raise OctopError(ErrorCode.AUTH_FAILED, "missing credentials")
-            request.state.octop_user = await resolve_user_from_token_async(server, raw)
+                raise OctopError(ErrorCode.MISSING_CREDENTIALS, "missing credentials")
+            request.state.octop_user = await resolve_user_from_token_async(
+                server, raw, method=request.method, path=path
+            )
             scope = await asyncio.get_running_loop().run_in_executor(
                 None, scope_of, server, request.state.octop_user
             )
@@ -74,7 +83,8 @@ def install(app: Any, server: Any) -> None:
                     exc.message,
                     exc_info=exc,
                 )
-            return JSONResponse(status_code=exc.status, content=exc.to_envelope())
+            locale = resolve_request_locale(request)
+            return JSONResponse(status_code=exc.status, content=exc.to_envelope(locale=locale))
 
         response = await call_next(request)
         if raw is not None:

@@ -20,14 +20,29 @@ export type StoredAppearance = {
 const VALID_PREFERENCES: ThemePreference[] = ["system", "light", "dark"];
 
 /**
- * Written next to the palette once the GenGrowth rebrand has run. Stored
- * "rose" without it was the old default written on every boot, not a choice,
- * so it moves to the new default once; a later explicit "rose" sticks.
+ * Written next to the palette by the GenGrowth fork. Stored "rose" without a
+ * marker was the old pink default written on every boot, not a choice, so it
+ * moves to the new default once. The first marker ("gengrowth") was written
+ * while "rose" still meant pink; upstream later made "rose" black/white and
+ * moved pink to "crimson", so an explicit pink "rose" under that marker moves
+ * to "crimson". Anything under the current marker is taken as stored.
  */
-const BRAND_MARKER = "gengrowth";
+const BRAND_MARKER = "gengrowth-2";
+const PINK_ROSE_BRAND_MARKER = "gengrowth";
 
 function migrateOldDefault(palette: ThemePalette): ThemePalette {
   return palette === "rose" ? DEFAULT_PALETTE : palette;
+}
+
+function migrateStoredPalette(
+  palette: ThemePalette,
+  brand: unknown,
+): ThemePalette {
+  if (brand === BRAND_MARKER) return palette;
+  if (brand === PINK_ROSE_BRAND_MARKER) {
+    return palette === "rose" ? "crimson" : palette;
+  }
+  return migrateOldDefault(palette);
 }
 
 function isPreference(value: unknown): value is ThemePreference {
@@ -36,6 +51,11 @@ function isPreference(value: unknown): value is ThemePreference {
   );
 }
 
+/** Retired curated keys remapped onto a still-shipped palette. */
+const RETIRED_PALETTE_MIGRATIONS: Record<string, ThemePalette> = {
+  amber: "slate",
+};
+
 function isPalette(value: unknown): value is ThemePalette {
   return (
     typeof value === "string" &&
@@ -43,17 +63,32 @@ function isPalette(value: unknown): value is ThemePalette {
   );
 }
 
+function resolvePalette(value: unknown): ThemePalette | null {
+  if (typeof value !== "string") return null;
+  if (value in RETIRED_PALETTE_MIGRATIONS) {
+    return RETIRED_PALETTE_MIGRATIONS[value];
+  }
+  if (isPalette(value)) return value;
+  return null;
+}
+
 function readLegacyPalette(): ThemePalette {
-  const stored = localStorage.getItem(LEGACY_PALETTE_STORAGE_KEY);
-  if (isPalette(stored)) return migrateOldDefault(stored);
-  return DEFAULT_PALETTE;
+  const stored = resolvePalette(
+    localStorage.getItem(LEGACY_PALETTE_STORAGE_KEY),
+  );
+  return stored ? migrateOldDefault(stored) : DEFAULT_PALETTE;
 }
 
 /**
  * Read light/dark preference + brand palette from the shared `theme` key.
  * Migrates legacy plain-string `theme` and `octop:ui-palette` values.
  */
-export function readStoredAppearance(): StoredAppearance {
+export function readStoredAppearance(userId?: number | null): StoredAppearance {
+  if (typeof userId === "number") {
+    const own = localStorage.getItem(userAppearanceStorageKey(userId));
+    if (!own) return defaultAppearance();
+    return parseUserAppearance(own);
+  }
   const raw = localStorage.getItem(THEME_STORAGE_KEY);
   if (!raw) {
     return {
@@ -79,13 +114,10 @@ export function readStoredAppearance(): StoredAppearance {
       const preference = isPreference(obj.preference)
         ? obj.preference
         : "system";
-      const storedPalette = isPalette(obj.palette)
-        ? obj.palette
+      const storedPalette = resolvePalette(obj.palette);
+      const palette = storedPalette
+        ? migrateStoredPalette(storedPalette, obj.brand)
         : readLegacyPalette();
-      const palette =
-        obj.brand === BRAND_MARKER
-          ? storedPalette
-          : migrateOldDefault(storedPalette);
       const customColor =
         normalizeHexColor(obj.customColor as string) ?? DEFAULT_CUSTOM_COLOR;
       return { preference, palette, customColor };
@@ -101,10 +133,50 @@ export function readStoredAppearance(): StoredAppearance {
   };
 }
 
-/** Persist both fields under the same `theme` key; drop legacy palette key. */
-export function writeStoredAppearance(appearance: StoredAppearance): void {
+function parseUserAppearance(raw: string): StoredAppearance {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      const obj = parsed as Record<string, unknown>;
+      return {
+        preference: isPreference(obj.preference) ? obj.preference : "system",
+        palette: resolvePalette(obj.palette) ?? DEFAULT_PALETTE,
+        customColor:
+          normalizeHexColor(obj.customColor as string) ?? DEFAULT_CUSTOM_COLOR,
+      };
+    }
+  } catch {
+    // fall through
+  }
+  return defaultAppearance();
+}
+
+export function defaultAppearance(): StoredAppearance {
+  return {
+    preference: "system",
+    palette: DEFAULT_PALETTE,
+    customColor: DEFAULT_CUSTOM_COLOR,
+  };
+}
+
+/** Per-user key so two accounts on one browser do not share a palette. */
+export function userAppearanceStorageKey(userId: number): string {
+  return `${THEME_STORAGE_KEY}:user:${userId}`;
+}
+
+function appearanceStorageKey(userId?: number | null): string {
+  return typeof userId === "number"
+    ? userAppearanceStorageKey(userId)
+    : THEME_STORAGE_KEY;
+}
+
+/** Persist both fields. A user id writes that account's key, not the shared boot key. */
+export function writeStoredAppearance(
+  appearance: StoredAppearance,
+  userId?: number | null,
+): void {
   localStorage.setItem(
-    THEME_STORAGE_KEY,
+    appearanceStorageKey(userId),
     JSON.stringify({
       preference: appearance.preference,
       palette: appearance.palette,
@@ -113,7 +185,9 @@ export function writeStoredAppearance(appearance: StoredAppearance): void {
         normalizeHexColor(appearance.customColor ?? "") ?? DEFAULT_CUSTOM_COLOR,
     }),
   );
-  localStorage.removeItem(LEGACY_PALETTE_STORAGE_KEY);
+  if (typeof userId !== "number") {
+    localStorage.removeItem(LEGACY_PALETTE_STORAGE_KEY);
+  }
 }
 
 /** One-shot boot read + migrate for ThemeProvider initial state. */

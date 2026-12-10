@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
 from octop.api.deps import current_user, get_server, require_admin, require_permission
+from octop.infra.auth.ldap.config import LDAP_KIND
+from octop.infra.auth.mfa import MfaService
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.users.expert_assignment import (
     AssignmentPlan,
@@ -20,10 +23,14 @@ from octop.infra.users.expert_assignment import (
 from octop.infra.users.identity import Role, User
 from octop.infra.users.permissions import (
     PERMISSIONS,
+    assert_can_assign_permissions,
     assert_can_manage_account,
-    effective_permissions,
+    expand_permission_grants,
 )
 from octop.infra.users.resource_policy import (
+    assert_default_backend_allowed,
+    normalize_allowed_backend_types,
+    normalize_default_backend_type,
     normalize_max_agents,
     normalize_monthly_budget_usd,
     normalize_token_quota,
@@ -34,13 +41,21 @@ from octop.infra.users.resource_policy import (
 from octop.infra.utils.locale import resolve_request_locale
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 UserBatchAction = Literal["enable", "disable", "delete", "set_token_quota", "set_max_agents"]
 
 
 class UserCreateBody(BaseModel):
     username: str = Field(min_length=1, max_length=64)
-    password: str = Field(min_length=1, max_length=200)
+    password: str | None = Field(default=None, max_length=200)
+    directory: bool = Field(
+        default=False,
+        description=(
+            "Create a passwordless account reserved for the configured LDAP directory. "
+            "The username must match the directory login name. A local password is ignored."
+        ),
+    )
     role: str = Field(
         default="user",
         description="Role-template public id (admin | user | custom ULID).",
@@ -57,6 +72,23 @@ class UserCreateBody(BaseModel):
         ge=0,
         allow_inf_nan=False,
         description="USD the account may spend per calendar month (server timezone). null = no limit.",
+    )
+    allowed_backend_types: list[str] | None = Field(
+        default=None,
+        description="Backend types this user may select. null means unrestricted.",
+    )
+    default_backend_type: str | None = Field(
+        default=None,
+        description="Backend type preselected when this user creates an expert. null means local_shell.",
+    )
+    create_default_expert: bool = Field(
+        default=False,
+        description="When true, create one expert from expert_template_id in this request.",
+    )
+    expert_template_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Expert catalog id. Defaults to general-assistant when omitted.",
     )
 
 
@@ -79,6 +111,14 @@ class UserPatchBody(BaseModel):
         ge=0,
         allow_inf_nan=False,
         description="USD the account may spend per calendar month (server timezone). null = no limit.",
+    )
+    allowed_backend_types: list[str] | None = Field(
+        default=None,
+        description="Backend types this user may select. null means unrestricted.",
+    )
+    default_backend_type: str | None = Field(
+        default=None,
+        description="Backend type preselected when this user creates an expert. null means local_shell.",
     )
 
 
@@ -115,11 +155,27 @@ class UserBatchResponse(BaseModel):
     failed: int
 
 
-def _row_to_dict(r: Any, policy: Any | None = None, server: Any = None) -> dict[str, Any]:
+def _directory_provider_id(server: Any) -> int | None:
+    if server is None or getattr(server, "services", None) is None:
+        return None
+    row = server.services.sso_repo.get_by_kind(LDAP_KIND)
+    return int(row.id) if row is not None else None
+
+
+def _row_to_dict(
+    r: Any,
+    policy: Any | None = None,
+    server: Any = None,
+    *,
+    directory_provider_id: int | None = None,
+) -> dict[str, Any]:
     now = int(time.time())
     locked_until = int(getattr(r, "login_locked_until", 0) or 0)
     locked = locked_until > now and not bool(r.disabled)
     retry_after = max(0, locked_until - now) if locked else 0
+    mfa_active = False
+    if server is not None and getattr(server, "services", None) is not None:
+        mfa_active = MfaService(server.services).has_verified_factor(int(r.id))
     return {
         "id": r.id,
         "username": r.username,
@@ -128,13 +184,20 @@ def _row_to_dict(r: Any, policy: Any | None = None, server: Any = None) -> dict[
         "email": r.email,
         "has_password": r.password_hash is not None,
         "sso_linked": r.sso_provider_id is not None and r.sso_subject is not None,
+        "directory": bool(
+            directory_provider_id is not None
+            and r.password_hash is None
+            and r.sso_provider_id == directory_provider_id
+        ),
+        "mfa_active": mfa_active,
         "disabled": bool(r.disabled),
         "login_failed_count": int(getattr(r, "login_failed_count", 0) or 0),
         "login_locked": locked,
         "login_locked_until": locked_until if locked else 0,
         "login_retry_after_seconds": retry_after,
         "created_at": int(r.created_at),
-        "permissions": list(getattr(r, "permissions", None) or []),
+        "last_login_at": (int(r.last_login_at) if getattr(r, "last_login_at", None) else None),
+        "permissions": expand_permission_grants(list(getattr(r, "permissions", None) or [])),
         "role_name": getattr(r, "role_name", None) or None,
         "avatar_icon": getattr(r, "avatar_icon", None) or None,
         "avatar_url": _user_avatar_url(server, int(r.id)) if server is not None else None,
@@ -146,7 +209,7 @@ def _user_avatar_url(server: Any, user_id: int) -> str | None:
     from octop.infra.users.profile_avatar import profile_avatar_url
 
     return profile_avatar_url(
-        server.services.paths.user_avatars_dir,
+        server.services.avatars("user"),
         str(user_id),
         f"/api/users/{user_id}/avatar",
     )
@@ -172,7 +235,8 @@ def _resolve_role_template(
 
 
 def _policy_kwargs_replace_from_pairs(pairs: list[tuple[str, str]]) -> dict[str, Any]:
-    from octop.infra.users.role_templates import policy_kwargs_replace_from_pairs
+    """Full replace: every known policy is set or cleared."""
+    from octop.infra.users.resource_policy import policy_kwargs_replace_from_pairs
 
     return policy_kwargs_replace_from_pairs(pairs)
 
@@ -198,20 +262,11 @@ def _policy_kwargs_from_body(body: UserCreateBody | UserPatchBody) -> dict[str, 
         policy_kwargs["max_agents"] = body.max_agents
     if "monthly_budget_usd" in body.model_fields_set:
         policy_kwargs["monthly_budget_usd"] = body.monthly_budget_usd
+    if "allowed_backend_types" in body.model_fields_set:
+        policy_kwargs["allowed_backend_types"] = body.allowed_backend_types
+    if "default_backend_type" in body.model_fields_set:
+        policy_kwargs["default_backend_type"] = body.default_backend_type
     return policy_kwargs
-
-
-def _assert_can_assign(actor: User, permissions: list[str]) -> None:
-    """Non-admin actors may only grant permissions they themselves hold."""
-    if actor.is_admin:
-        return
-    missing = sorted(set(permissions) - set(actor.permissions or []))
-    if missing:
-        raise OctopError(
-            ErrorCode.FORBIDDEN,
-            "cannot grant permissions you do not hold",
-            details={"missing": missing},
-        )
 
 
 def _can_manage_users(row: Any) -> bool:
@@ -254,6 +309,8 @@ async def list_permission_catalog(
     items: list[dict[str, str]] = []
     zh = locale.startswith("zh")
     for key, p in PERMISSIONS.items():
+        if not p.assignable:
+            continue
         labels = [(p.label_zh, p.label_en), *p.extra_tabs]
         for label_zh, label_en in labels:
             items.append(
@@ -274,15 +331,33 @@ async def list_users(
 ) -> list[dict[str, Any]]:
     rows = server.user_manager.list_all(include_disabled=True)
     policy_map = server.services.user_policy_repo.list_by_user_ids([r.id for r in rows])
-    return [_row_to_dict(r, policy_map.get(r.id), server) for r in rows]
+    ldap_id = _directory_provider_id(server)
+    return [
+        _row_to_dict(r, policy_map.get(r.id), server, directory_provider_id=ldap_id) for r in rows
+    ]
+
+
+def _expert_template_id(body: UserCreateBody) -> str | None:
+    """Market template id to bootstrap, or ``None`` when the caller opted out.
+
+    The id is not checked against the local catalog. Creation pulls it from
+    the expert market and still succeeds when that pull fails.
+    """
+    if not body.create_default_expert:
+        return None
+    from octop.infra.agents.experts.default_agent import DEFAULT_EXPERT_ID
+
+    return (body.expert_template_id or "").strip() or DEFAULT_EXPERT_ID
 
 
 @router.post("", status_code=201)
 async def create_user(
     body: UserCreateBody,
+    request: Request,
     actor: Any = Depends(require_permission("users")),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
+    template_id = _expert_template_id(body)
     role_id, template_name, template_perms, template_policies = _resolve_role_template(
         server, body.role
     )
@@ -293,7 +368,7 @@ async def create_user(
         permissions = list(body.permissions)
     else:
         permissions = list(template_perms)
-    _assert_can_assign(actor, permissions)
+    assert_can_assign_permissions(actor, permissions)
     # Template is a full replace; request body fields overlay on top.
     policy_kwargs = _policy_kwargs_replace_from_pairs(template_policies)
     policy_kwargs.update(_policy_kwargs_from_body(body))
@@ -305,31 +380,70 @@ async def create_user(
         normalize_max_agents(policy_kwargs["max_agents"])
     if "monthly_budget_usd" in policy_kwargs:
         normalize_monthly_budget_usd(policy_kwargs["monthly_budget_usd"])
+    if "allowed_backend_types" in policy_kwargs:
+        normalize_allowed_backend_types(policy_kwargs["allowed_backend_types"])
+    if "default_backend_type" in policy_kwargs:
+        normalize_default_backend_type(policy_kwargs["default_backend_type"])
+    if "default_backend_type" in policy_kwargs or "allowed_backend_types" in policy_kwargs:
+        default_value = (
+            normalize_default_backend_type(policy_kwargs.get("default_backend_type"))
+            if "default_backend_type" in policy_kwargs
+            else None
+        )
+        allowed_value = (
+            normalize_allowed_backend_types(policy_kwargs.get("allowed_backend_types"))
+            if "allowed_backend_types" in policy_kwargs
+            else None
+        )
+        assert_default_backend_allowed(default_value, allowed_value)
     role_name = (
         _clean_role_name(body.role_name) if "role_name" in body.model_fields_set else template_name
     )
+    directory_provider_id = None
+    password = body.password
+    if body.directory:
+        provider = server.services.sso_repo.get_by_kind(LDAP_KIND)
+        if provider is None:
+            raise OctopError(ErrorCode.LDAP_NOT_CONFIGURED, "LDAP is not configured")
+        directory_provider_id = int(provider.id)
+        password = None
     user = await server.user_manager.create(
         username=body.username,
-        password=body.password,
+        password=password,
         role=role_id,
         display_name=body.display_name,
         email=body.email,
         permissions=permissions,
         role_name=role_name,
+        directory_provider_id=directory_provider_id,
     )
     await server.user_manager.set_resource_policy(user.username, **policy_kwargs)
-    visible_nav = role_visible_nav(server.services.db, user)
-    if visible_nav is not None and "experts" not in visible_nav:
-        # The Experts page is hidden, so this account cannot create its first expert.
-        from octop.infra.agents.experts.default_agent import try_bootstrap_default_agent
+    from octop.infra.agents.experts.default_agent import (  # noqa: PLC0415
+        try_bootstrap_default_agent,
+        try_install_role_published_expert,
+    )
 
-        await try_bootstrap_default_agent(server, user_id=user.id, locale=user.locale)
-    from octop.infra.agents.experts.default_agent import try_install_role_published_expert
-
+    if template_id is not None:
+        await try_bootstrap_default_agent(
+            server,
+            user_id=user.id,
+            locale=resolve_request_locale(request),
+            expert_id=template_id,
+        )
+    else:
+        visible_nav = role_visible_nav(server.services.db, user)
+        if visible_nav is not None and "experts" not in visible_nav:
+            # The Experts page is hidden, so this account cannot create its first expert.
+            await try_bootstrap_default_agent(server, user_id=user.id, locale=user.locale)
     await try_install_role_published_expert(server, user_id=user.id)
     row = server.user_manager.get_row(user.id)
     assert row is not None
-    return _row_to_dict(row, server.services.user_policy_repo.list_for_user(row.id), server)
+    return _row_to_dict(
+        row,
+        server.services.user_policy_repo.list_for_user(row.id),
+        server,
+        directory_provider_id=_directory_provider_id(server),
+    )
 
 
 def _batch_fail(user_id: int, *, code: str, error: str) -> UserBatchItemResult:
@@ -451,7 +565,12 @@ async def get_user(
     row = server.user_manager.get_row(user_id)
     if row is None:
         raise OctopError(ErrorCode.NOT_FOUND, "user not found")
-    return _row_to_dict(row, server.services.user_policy_repo.list_for_user(row.id), server)
+    return _row_to_dict(
+        row,
+        server.services.user_policy_repo.list_for_user(row.id),
+        server,
+        directory_provider_id=_directory_provider_id(server),
+    )
 
 
 @router.patch("/{user_id}")
@@ -466,7 +585,7 @@ async def patch_user(
         raise OctopError(ErrorCode.NOT_FOUND, "user not found")
     assert_can_manage_account(actor, str(row.role))
     if body.permissions is not None:
-        _assert_can_assign(actor, body.permissions)
+        assert_can_assign_permissions(actor, body.permissions)
         # An administrator account keeps full access. The form stores that as
         # an empty permission list, which is not a removal of user management.
         stays_admin = (
@@ -487,7 +606,7 @@ async def patch_user(
             raise OctopError(ErrorCode.FORBIDDEN, "cannot demote yourself")
         _require_admin_to_grant_admin(actor, role_id)
         if body.permissions is None:
-            _assert_can_assign(actor, template_perms)
+            assert_can_assign_permissions(actor, template_perms)
         await server.user_manager.set_role(row.username, role_id)
         if "role_name" not in body.model_fields_set:
             server.services.user_repo.set_role_name(user_id, template_name)
@@ -523,7 +642,7 @@ async def patch_user(
         from octop.infra.users.profile_avatar import clean_avatar_icon, delete_profile_avatar
 
         server.services.user_repo.set_avatar_icon(user_id, clean_avatar_icon(body.avatar_icon))
-        delete_profile_avatar(server.services.paths.user_avatars_dir, str(user_id))
+        delete_profile_avatar(server.services.avatars("user"), str(user_id))
     policy_kwargs = _policy_kwargs_from_body(body)
     if policy_kwargs:
         await server.user_manager.set_resource_policy(row.username, **policy_kwargs)
@@ -533,6 +652,7 @@ async def patch_user(
         updated,
         server.services.user_policy_repo.list_for_user(updated.id),
         server,
+        directory_provider_id=_directory_provider_id(server),
     )
 
 
@@ -548,6 +668,21 @@ async def unlock_user_login(
         raise OctopError(ErrorCode.NOT_FOUND, "user not found")
     assert_can_manage_account(actor, str(row.role))
     await server.user_manager.unlock_login(row.username)
+
+
+@router.delete("/{user_id}/mfa", status_code=204, summary="Admin reset MFA factors")
+async def admin_reset_mfa(
+    user_id: int,
+    actor: Any = Depends(require_permission("users")),
+    server: Any = Depends(get_server),
+) -> Response:
+    """Clear TOTP, passkeys, and recovery codes for ``user_id``; bump their mfa_version."""
+    row = server.user_manager.get_row(user_id)
+    if row is None:
+        raise OctopError(ErrorCode.NOT_FOUND, "user not found")
+    assert_can_manage_account(actor, str(row.role))
+    MfaService(server.services).admin_reset(target_user_id=user_id, actor=actor.username)
+    return Response(status_code=204)
 
 
 @router.post("/{user_id}/reset-password", status_code=204)
@@ -594,7 +729,7 @@ async def upload_user_avatar(
     from octop.infra.users.profile_avatar import write_profile_avatar
 
     write_profile_avatar(
-        server.services.paths.user_avatars_dir,
+        server.services.avatars("user"),
         str(user_id),
         await file.read(),
     )
@@ -604,16 +739,15 @@ async def upload_user_avatar(
 @router.get("/{user_id}/avatar")
 async def get_user_avatar(
     user_id: int,
-    actor: Any = Depends(current_user),
+    _: Any = Depends(current_user),
     server: Any = Depends(get_server),
 ) -> Any:
-    if actor.id != user_id and "users" not in effective_permissions(actor):
-        raise OctopError(ErrorCode.FORBIDDEN, "not allowed to read this avatar")
+    """Portrait for any signed-in user. Shared conversations show each sender."""
     from octop.infra.users.profile_avatar import avatar_response
 
     if server.user_manager.get_row(user_id) is None:
         raise OctopError(ErrorCode.NOT_FOUND, "user not found")
-    return avatar_response(server.services.paths.user_avatars_dir, str(user_id))
+    return avatar_response(server.services.avatars("user"), str(user_id))
 
 
 @router.delete("/{user_id}/avatar", status_code=204)
@@ -628,7 +762,7 @@ async def delete_user_avatar(
     assert_can_manage_account(actor, str(row.role))
     from octop.infra.users.profile_avatar import delete_profile_avatar
 
-    delete_profile_avatar(server.services.paths.user_avatars_dir, str(user_id))
+    delete_profile_avatar(server.services.avatars("user"), str(user_id))
 
 
 class ExpertAssignmentSelection(BaseModel):

@@ -4,13 +4,14 @@ import { useNavigate } from "react-router-dom";
 import { usePathVisible } from "../../../hooks/usePathVisible";
 import { Switch } from "antd";
 import { Info, Settings2 } from "lucide-react";
+import cx from "classnames";
 import SearchablePickerPanel, {
   pickerStyles,
 } from "../../../components/ChatPicker/SearchablePickerPanel";
 import { message } from "@/utils/antdMessage";
 import type { KnowledgeBase } from "../../../api/modules/knowledgeBases";
 import { useCurrentUser } from "../../../hooks/useCurrentUser";
-import { knowledgeIconForName } from "../../KnowledgeBases/knowledgeIcons";
+import { KnowledgeBaseAvatar } from "../../KnowledgeBases/knowledgeIcons";
 import styles from "../index.module.less";
 
 interface KnowledgePickerPopoverProps {
@@ -74,12 +75,17 @@ export default function KnowledgePickerPopover({
         return (
           <div
             key={knowledgeBase.id}
-            className={`${styles.connectorPickerItem} ${
-              active ? styles.connectorPickerItemActive : ""
-            }`}
+            className={cx(
+              styles.connectorPickerItem,
+              active && styles.connectorPickerItemActive,
+            )}
           >
             <span className={styles.knowledgePickerAvatar}>
-              {knowledgeIconForName(knowledgeBase.icon_name, 16)}
+              <KnowledgeBaseAvatar
+                iconUrl={knowledgeBase.icon_url}
+                iconName={knowledgeBase.icon_name}
+                size={knowledgeBase.icon_url?.trim() ? 32 : 16}
+              />
             </span>
             <span className={pickerStyles.itemText}>
               <span className={pickerStyles.itemName}>

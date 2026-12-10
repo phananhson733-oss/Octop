@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Spin } from "antd";
-import { CheckCircleOutlined } from "@ant-design/icons";
+import { CheckCircle2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import cx from "classnames";
 
 import {
   connectorsApi,
@@ -105,7 +106,7 @@ export function AgentlyAuth({
   };
 
   return (
-    <div className={`${styles.feishuUserAuthBox} ${styles.agentlyAuthBox}`}>
+    <div className={cx(styles.feishuUserAuthBox, styles.agentlyAuthBox)}>
       <div className={styles.feishuUserAuthTitle}>
         {dingtalk
           ? t("connectors.dingtalkAuthTitle", "钉钉账号授权")
@@ -119,7 +120,7 @@ export function AgentlyAuth({
         }
         role="status"
       >
-        {auth?.status === "authorized" && <CheckCircleOutlined />}
+        {auth?.status === "authorized" && <CheckCircle2 size={14} />}
         {auth ? statusLabels[auth.status] : !error && <Spin size="small" />}
       </div>
       {(error || auth?.error) && (

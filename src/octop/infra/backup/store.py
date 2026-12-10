@@ -30,8 +30,8 @@ def _iso_utc_from_timestamp(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=UTC).isoformat()
 
 
-def resolve_backup_created_at(name: str, path: Path, *, mtime: float) -> str:
-    """Filename stamp → birth time → mtime."""
+def backup_created_at_from_name(name: str, *, fallback_iso: str | None = None) -> str:
+    """Prefer the ``YYYYMMDDTHHMMSSZ`` stamp embedded in Octop backup names."""
     match = _BACKUP_CREATED_RE.search(name)
     if match:
         stamp = match.group(1)  # YYYYMMDDTHHMMSSZ
@@ -41,10 +41,27 @@ def resolve_backup_created_at(name: str, path: Path, *, mtime: float) -> str:
             pass
         else:
             return parsed.isoformat()
+    if fallback_iso:
+        return fallback_iso
+    return datetime.now(tz=UTC).isoformat()
+
+
+def resolve_backup_created_at(name: str, path: Path, *, mtime: float) -> str:
+    """Filename stamp → birth time → mtime."""
     birth = getattr(path.stat(), "st_birthtime", None)
     if isinstance(birth, int | float) and birth > 0:
-        return _iso_utc_from_timestamp(float(birth))
-    return _iso_utc_from_timestamp(mtime)
+        fallback = _iso_utc_from_timestamp(float(birth))
+    else:
+        fallback = _iso_utc_from_timestamp(mtime)
+    return backup_created_at_from_name(name, fallback_iso=fallback)
+
+
+def is_backup_archive_filename(name: str) -> bool:
+    """True for ``.tar.gz`` / ``.tgz`` backup archives (not meta sidecars)."""
+    base = Path(name).name
+    if base != name.strip() or "/" in base or "\\" in base:
+        return False
+    return any(base.endswith(suffix) for suffix in _BACKUP_SUFFIXES)
 
 
 @dataclass(frozen=True)
@@ -188,6 +205,29 @@ def write_backup_file(paths: PathLayout, filename: str, data: bytes) -> BackupFi
     return backup_file_info(dest)
 
 
+def move_file_replace(src: Path, dest: Path) -> None:
+    """Move *src* onto *dest*.
+
+    ``Path.replace`` raises ``EXDEV`` when the paths are on different filesystems.
+    Copy and then delete so a backup written under the system temp dir can land
+    on another disk.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        src.replace(dest)
+    except OSError:
+        # Other filesystem: copy beside the target first so a failed copy never
+        # leaves a half-written archive under a real backup name.
+        partial = dest.with_name(f".{dest.name}.partial")
+        try:
+            shutil.copy2(src, partial)
+            os.replace(partial, dest)  # same directory: always a rename
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        src.unlink(missing_ok=True)
+
+
 def place_backup_file(paths: PathLayout, filename: str, src: Path) -> BackupFileInfo:
     """Move *src* into ``backups_dir`` under *filename* (atomic replace when possible)."""
     paths.ensure_backups_dir()
@@ -198,20 +238,7 @@ def place_backup_file(paths: PathLayout, filename: str, src: Path) -> BackupFile
         src.chmod(0o600)
     if src.resolve() == dest.resolve():
         return backup_file_info(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        src.replace(dest)
-    except OSError:
-        # Other filesystem: copy beside the target first so a failed copy never
-        # leaves a half-written archive under a real backup name.
-        partial = dest.with_name(f".{dest.name}.partial")
-        try:
-            shutil.copy2(src, partial)
-            partial.replace(dest)
-        except BaseException:
-            partial.unlink(missing_ok=True)
-            raise
-        src.unlink(missing_ok=True)
+    move_file_replace(src, dest)
     return backup_file_info(dest)
 
 

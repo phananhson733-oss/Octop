@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   loadAppearanceOnBoot,
   readStoredAppearance,
+  userAppearanceStorageKey,
   writeStoredAppearance,
 } from "./appearanceStorage";
 import {
@@ -14,6 +15,9 @@ import {
 afterEach(() => {
   localStorage.removeItem(THEME_STORAGE_KEY);
   localStorage.removeItem(LEGACY_PALETTE_STORAGE_KEY);
+  localStorage.removeItem(userAppearanceStorageKey(1));
+  localStorage.removeItem(userAppearanceStorageKey(2));
+  localStorage.removeItem(userAppearanceStorageKey(3));
 });
 
 describe("appearanceStorage", () => {
@@ -84,7 +88,7 @@ describe("appearanceStorage", () => {
     expect(JSON.parse(localStorage.getItem(THEME_STORAGE_KEY)!)).toEqual({
       preference: "light",
       palette: "custom",
-      brand: "gengrowth",
+      brand: "gengrowth-2",
       customColor: "#00aa55",
     });
   });
@@ -95,12 +99,12 @@ describe("appearanceStorage", () => {
 
     const appearance = loadAppearanceOnBoot();
     expect(appearance.preference).toBe("dark");
-    expect(appearance.palette).toBe("amber");
+    expect(appearance.palette).toBe("slate");
     expect(localStorage.getItem(LEGACY_PALETTE_STORAGE_KEY)).toBeNull();
     expect(JSON.parse(localStorage.getItem(THEME_STORAGE_KEY)!)).toEqual({
       preference: "dark",
-      palette: "amber",
-      brand: "gengrowth",
+      palette: "slate",
+      brand: "gengrowth-2",
       customColor: DEFAULT_CUSTOM_COLOR.toLowerCase(),
     });
   });
@@ -122,6 +126,19 @@ describe("appearanceStorage", () => {
     expect(loadAppearanceOnBoot().palette).toBe("rose");
   });
 
+  it("moves a pink rose picked under the first marker to crimson", () => {
+    localStorage.setItem(
+      THEME_STORAGE_KEY,
+      JSON.stringify({
+        preference: "light",
+        palette: "rose",
+        brand: "gengrowth",
+      }),
+    );
+    expect(loadAppearanceOnBoot().palette).toBe("crimson");
+    expect(loadAppearanceOnBoot().palette).toBe("crimson");
+  });
+
   it("falls back safely on invalid JSON or unknown values", () => {
     localStorage.setItem(THEME_STORAGE_KEY, "{not-json");
     expect(readStoredAppearance().preference).toBe("system");
@@ -133,5 +150,33 @@ describe("appearanceStorage", () => {
     );
     expect(readStoredAppearance().preference).toBe("system");
     expect(readStoredAppearance().palette).toBe(DEFAULT_PALETTE);
+  });
+
+  it("keeps each user's palette separate from the shared boot key", () => {
+    writeStoredAppearance(
+      {
+        preference: "dark",
+        palette: "violet",
+        customColor: DEFAULT_CUSTOM_COLOR,
+      },
+      1,
+    );
+    writeStoredAppearance(
+      {
+        preference: "light",
+        palette: "indigo",
+        customColor: DEFAULT_CUSTOM_COLOR,
+      },
+      2,
+    );
+    localStorage.setItem(
+      THEME_STORAGE_KEY,
+      JSON.stringify({ preference: "dark", palette: "tech" }),
+    );
+
+    expect(readStoredAppearance(1).palette).toBe("violet");
+    expect(readStoredAppearance(2).palette).toBe("indigo");
+    expect(readStoredAppearance(3).palette).toBe(DEFAULT_PALETTE);
+    expect(readStoredAppearance().palette).toBe("tech");
   });
 });

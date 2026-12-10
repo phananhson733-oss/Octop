@@ -13,8 +13,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, File, UploadFile
 from pydantic import BaseModel, Field
 
-from octop.api.deps import get_server, require_permission
-from octop.api.routers.users import _assert_can_assign
+from octop.api.deps import get_server, require_any_permission, require_permission
 from octop.infra.db.repos.user_roles import (
     BUILTIN_USER_ROLE_IDS,
     UserRoleRepo,
@@ -24,11 +23,18 @@ from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.users.api_scope import POLICY_API_SCOPE, normalize_api_scope
 from octop.infra.users.expert_access import POLICY_ALLOWED_EXPERT_TEMPLATES
 from octop.infra.users.identity import User
-from octop.infra.users.permissions import ALL_PERMISSION_KEYS, validate_permission_keys
+from octop.infra.users.permissions import (
+    ASSIGNABLE_PERMISSION_KEYS,
+    assert_can_assign_permissions,
+    expand_permission_grants,
+    validate_permission_keys,
+)
 from octop.infra.users.plugin_access import POLICY_ALLOWED_PLUGIN_UI, normalize_plugin_ui_grants
 from octop.infra.users.resource_grants import normalize_resource_grants
 from octop.infra.users.resource_policy import (
+    POLICY_ALLOWED_BACKEND_TYPES,
     POLICY_DEFAULT_ASSISTANT,
+    POLICY_DEFAULT_BACKEND_TYPE,
     POLICY_DEFAULT_KNOWLEDGE_BASES,
     POLICY_DEFAULT_MODEL,
     POLICY_DEFAULT_PUBLISHED_EXPERT,
@@ -39,11 +45,16 @@ from octop.infra.users.resource_policy import (
     POLICY_VISIBLE_NAV,
     POLICY_WORKSPACE_ROOT_DIR,
     active_policy_value,
+    allowed_backend_types_of,
+    assert_default_backend_allowed,
+    default_backend_type_of,
     default_knowledge_bases_of,
     default_published_experts_of,
     hidden_expert_tabs_of,
     max_agents_of,
     monthly_budget_usd_of,
+    normalize_allowed_backend_types,
+    normalize_default_backend_type,
     normalize_default_knowledge_bases,
     normalize_default_published_experts,
     normalize_hidden_expert_tabs,
@@ -73,6 +84,8 @@ _KNOWN_POLICIES = {
     POLICY_DEFAULT_PUBLISHED_EXPERT,
     POLICY_DEFAULT_ASSISTANT,
     POLICY_DEFAULT_MODEL,
+    POLICY_ALLOWED_BACKEND_TYPES,
+    POLICY_DEFAULT_BACKEND_TYPE,
 }
 
 
@@ -114,7 +127,7 @@ def _public(server: Any, row: UserRoleRow) -> dict[str, Any]:
     return public_role(
         row,
         avatar_url=profile_avatar_url(
-            server.services.paths.role_avatars_dir,
+            server.services.avatars("role"),
             row.user_role_id,
             f"/api/users/roles/{row.user_role_id}/avatar",
         ),
@@ -168,6 +181,8 @@ def _policies_from_fields(
     default_knowledge_bases: str | None,
     hidden_expert_tabs: str | None,
     default_published_expert: str | None,
+    allowed_backend_types: Any,
+    default_backend_type: Any = None,
 ) -> list[tuple[str, str]]:
     items: list[tuple[str, str]] = []
     root = normalize_workspace_root_dir(workspace_root_dir)
@@ -194,6 +209,13 @@ def _policies_from_fields(
     experts = normalize_default_published_experts(default_published_expert)
     if experts:
         items.append((POLICY_DEFAULT_PUBLISHED_EXPERT, experts))
+    backends = normalize_allowed_backend_types(allowed_backend_types)
+    if backends:
+        items.append((POLICY_ALLOWED_BACKEND_TYPES, backends))
+    default_backend = normalize_default_backend_type(default_backend_type)
+    assert_default_backend_allowed(default_backend, backends)
+    if default_backend:
+        items.append((POLICY_DEFAULT_BACKEND_TYPE, default_backend))
     return items
 
 
@@ -219,6 +241,8 @@ def _policies_from_items(items: list[PolicyItem]) -> list[tuple[str, str]]:
         default_knowledge_bases=by_name.get(POLICY_DEFAULT_KNOWLEDGE_BASES),
         hidden_expert_tabs=by_name.get(POLICY_HIDDEN_EXPERT_TABS),
         default_published_expert=by_name.get(POLICY_DEFAULT_PUBLISHED_EXPERT),
+        allowed_backend_types=by_name.get(POLICY_ALLOWED_BACKEND_TYPES),
+        default_backend_type=by_name.get(POLICY_DEFAULT_BACKEND_TYPE),
     )
 
     if POLICY_ALLOWED_PLUGIN_UI in by_name:
@@ -274,7 +298,7 @@ def _policies_for_write(body: UserRoleBody | UserRolePatchBody) -> list[tuple[st
 
 def public_role(row: UserRoleRow, *, avatar_url: str | None = None) -> dict[str, Any]:
     if row.is_admin:
-        permissions = sorted(ALL_PERMISSION_KEYS)
+        permissions = sorted(ASSIGNABLE_PERMISSION_KEYS)
         system_role = "admin"
         policies: list[dict[str, str]] = []
         workspace_root_dir = None
@@ -285,8 +309,10 @@ def public_role(row: UserRoleRow, *, avatar_url: str | None = None) -> dict[str,
         default_knowledge_bases: list[str] = []
         hidden_expert_tabs: list[str] = []
         default_published_experts: list[str] = []
+        allowed_backend_types = None
+        default_backend_type = None
     else:
-        permissions = list(row.permissions)
+        permissions = expand_permission_grants(list(row.permissions))
         system_role = "user"
         policies = [{"name": name, "value": value} for name, value in row.policies]
         workspace_root_dir = workspace_root_dir_of(row.policy_value(POLICY_WORKSPACE_ROOT_DIR))
@@ -300,6 +326,12 @@ def public_role(row: UserRoleRow, *, avatar_url: str | None = None) -> dict[str,
         hidden_expert_tabs = hidden_expert_tabs_of(row.policy_value(POLICY_HIDDEN_EXPERT_TABS))
         default_published_experts = default_published_experts_of(
             row.policy_value(POLICY_DEFAULT_PUBLISHED_EXPERT)
+        )
+        allowed_backend_types = allowed_backend_types_of(
+            row.policy_value(POLICY_ALLOWED_BACKEND_TYPES)
+        )
+        default_backend_type = default_backend_type_of(
+            row.policy_value(POLICY_DEFAULT_BACKEND_TYPE)
         )
     return {
         "user_role_id": row.user_role_id,
@@ -318,6 +350,8 @@ def public_role(row: UserRoleRow, *, avatar_url: str | None = None) -> dict[str,
         "default_knowledge_bases": default_knowledge_bases,
         "hidden_expert_tabs": hidden_expert_tabs,
         "default_published_experts": default_published_experts,
+        "allowed_backend_types": allowed_backend_types,
+        "default_backend_type": default_backend_type,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
         "avatar_icon": row.avatar_icon,
@@ -337,7 +371,7 @@ def _name_taken(exc: ValueError) -> None:
 
 @router.get("", summary="List role templates")
 async def list_user_roles(
-    _: Any = Depends(require_permission("users")),
+    _: Any = Depends(require_any_permission("users", "user_roles")),
     server: Any = Depends(get_server),
 ) -> list[dict[str, Any]]:
     return [_public(server, row) for row in _repo(server).list_all()]
@@ -346,14 +380,14 @@ async def list_user_roles(
 @router.post("", status_code=201, summary="Create a role template")
 async def create_user_role(
     body: UserRoleBody,
-    actor: User = Depends(require_permission("users")),
+    actor: User = Depends(require_permission("user_roles")),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     try:
         permissions = validate_permission_keys(body.permissions)
     except ValueError as exc:
         raise OctopError(ErrorCode.FORBIDDEN, str(exc), status=400) from exc
-    _assert_can_assign(actor, permissions)
+    assert_can_assign_permissions(actor, permissions)
     policies = _policies_for_write(body) or []
     try:
         row = _repo(server).create(
@@ -378,7 +412,8 @@ async def create_user_role(
     "/{user_role_id}",
     summary="Update a role template",
     description="Permission keys added or removed here also reach the accounts already in the "
-    "role; keys an account holds apart from the role stay. The `default_published_expert` "
+    "role, and so do resource limits whose value changes; keys and limits an account holds "
+    "apart from the role stay. The `default_published_expert` "
     "policy takes comma-separated published expert ids; templates added here are installed for "
     "the role's accounts that have no expert from them (`default_expert_installed` counts the "
     "accounts), removed ones delete nothing.",
@@ -386,7 +421,7 @@ async def create_user_role(
 async def patch_user_role(
     user_role_id: str,
     body: UserRolePatchBody,
-    actor: User = Depends(require_permission("users")),
+    actor: User = Depends(require_permission("user_roles")),
     server: Any = Depends(get_server),
 ) -> dict[str, Any]:
     current = _repo(server).get(user_role_id)
@@ -397,17 +432,18 @@ async def patch_user_role(
     if "description" in body.model_fields_set:
         description = _clean_description(body.description)
     avatar_icon: str | None | object = ...
-    if "avatar_icon" in body.model_fields_set:
-        from octop.infra.users.profile_avatar import clean_avatar_icon, delete_profile_avatar
+    avatar_icon_updated = "avatar_icon" in body.model_fields_set
+    if avatar_icon_updated:
+        from octop.infra.users.profile_avatar import clean_avatar_icon
 
         avatar_icon = clean_avatar_icon(body.avatar_icon)
-        delete_profile_avatar(server.services.paths.role_avatars_dir, user_role_id)
     if current.is_admin:
         if name is None and description is ... and avatar_icon is ...:
             return _public(server, current)
         try:
-            updated = _repo(server).update(
+            updated = await server.user_manager.update_role_template_and_sync(
                 user_role_id,
+                actor=actor.username,
                 user_role_name=name,
                 description=description,
                 avatar_icon=avatar_icon,
@@ -415,7 +451,10 @@ async def patch_user_role(
         except ValueError as exc:
             _name_taken(exc)
             raise
-        assert updated is not None
+        if avatar_icon_updated:
+            from octop.infra.users.profile_avatar import delete_profile_avatar
+
+            delete_profile_avatar(server.services.avatars("role"), user_role_id)
         server.services.audit_repo.write(
             actor=actor.username,
             action="user_role.update",
@@ -429,7 +468,7 @@ async def patch_user_role(
             permissions = validate_permission_keys(body.permissions)
         except ValueError as exc:
             raise OctopError(ErrorCode.FORBIDDEN, str(exc), status=400) from exc
-        _assert_can_assign(actor, permissions)
+        assert_can_assign_permissions(actor, permissions)
     policies = _policies_for_write(body)
     # Older dashboards rebuild the policy array without this security boundary.
     # Omission must not silently restore unrestricted UI access.
@@ -439,8 +478,9 @@ async def patch_user_role(
             if previous is not None and not any(name == key for name, _ in policies):
                 policies.append((key, previous))
     try:
-        updated = _repo(server).update(
+        updated = await server.user_manager.update_role_template_and_sync(
             user_role_id,
+            actor=actor.username,
             user_role_name=name,
             description=description,
             permissions=permissions,
@@ -450,16 +490,15 @@ async def patch_user_role(
     except ValueError as exc:
         _name_taken(exc)
         raise
-    assert updated is not None
+    if avatar_icon_updated:
+        from octop.infra.users.profile_avatar import delete_profile_avatar
+
+        delete_profile_avatar(server.services.avatars("role"), user_role_id)
     server.services.audit_repo.write(
         actor=actor.username,
         action="user_role.update",
         target=updated.user_role_name,
     )
-    if permissions is not None:
-        await server.user_manager.apply_role_permission_change(
-            user_role_id, current.permissions, updated.permissions
-        )
     payload = _public(server, updated)
     # Newly named templates also reach the accounts already in the role.
     before = default_published_experts_of(current.policy_value(POLICY_DEFAULT_PUBLISHED_EXPERT))
@@ -476,7 +515,7 @@ async def patch_user_role(
 @router.delete("/{user_role_id}", status_code=204, summary="Delete a role template")
 async def delete_user_role(
     user_role_id: str,
-    actor: User = Depends(require_permission("users")),
+    actor: User = Depends(require_permission("user_roles")),
     server: Any = Depends(get_server),
 ) -> None:
     current = _repo(server).get(user_role_id)
@@ -493,7 +532,7 @@ async def delete_user_role(
     _repo(server).delete(user_role_id)
     from octop.infra.users.profile_avatar import delete_profile_avatar
 
-    delete_profile_avatar(server.services.paths.role_avatars_dir, user_role_id)
+    delete_profile_avatar(server.services.avatars("role"), user_role_id)
     server.services.audit_repo.write(
         actor=actor.username,
         action="user_role.delete",
@@ -505,7 +544,7 @@ async def delete_user_role(
 async def upload_role_avatar(
     user_role_id: str,
     file: UploadFile = File(...),  # noqa: B008
-    _: Any = Depends(require_permission("users")),
+    _: Any = Depends(require_permission("user_roles")),
     server: Any = Depends(get_server),
 ) -> dict[str, str | None]:
     row = _repo(server).get(user_role_id)
@@ -514,7 +553,7 @@ async def upload_role_avatar(
     from octop.infra.users.profile_avatar import write_profile_avatar
 
     write_profile_avatar(
-        server.services.paths.role_avatars_dir,
+        server.services.avatars("role"),
         user_role_id,
         await file.read(),
     )
@@ -524,24 +563,24 @@ async def upload_role_avatar(
 @router.get("/{user_role_id}/avatar")
 async def get_role_avatar(
     user_role_id: str,
-    _: Any = Depends(require_permission("users")),
+    _: Any = Depends(require_any_permission("users", "user_roles")),
     server: Any = Depends(get_server),
 ) -> Any:
     from octop.infra.users.profile_avatar import avatar_response
 
     if _repo(server).get(user_role_id) is None:
         raise OctopError(ErrorCode.NOT_FOUND, "role not found")
-    return avatar_response(server.services.paths.role_avatars_dir, user_role_id)
+    return avatar_response(server.services.avatars("role"), user_role_id)
 
 
 @router.delete("/{user_role_id}/avatar", status_code=204)
 async def delete_role_avatar(
     user_role_id: str,
-    _: Any = Depends(require_permission("users")),
+    _: Any = Depends(require_permission("user_roles")),
     server: Any = Depends(get_server),
 ) -> None:
     if _repo(server).get(user_role_id) is None:
         raise OctopError(ErrorCode.NOT_FOUND, "role not found")
     from octop.infra.users.profile_avatar import delete_profile_avatar
 
-    delete_profile_avatar(server.services.paths.role_avatars_dir, user_role_id)
+    delete_profile_avatar(server.services.avatars("role"), user_role_id)

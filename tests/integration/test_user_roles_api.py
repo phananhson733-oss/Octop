@@ -68,11 +68,10 @@ async def test_builtin_roles_invite_reads_role_at_redeem(env):
         },
     )
     assert renamed.status_code == 200, renamed.text
-    kept = await c.get(f"/api/users/{uid}", headers=auth)
-    assert kept.json()["role_name"] == "分析师"
-    # Permission edits reach the accounts in the role; their name and quota stay.
-    assert kept.json()["permissions"] == ["desktop"]
-    assert kept.json()["token_quota"] == 1000
+    synced = await c.get(f"/api/users/{uid}", headers=auth)
+    assert synced.json()["role_name"] == "分析"
+    assert synced.json()["permissions"] == ["desktop"]
+    assert synced.json()["token_quota"] == 5
 
     # Still assigned — delete must be refused.
     blocked = await c.delete(f"/api/users/roles/{role['user_role_id']}", headers=auth)
@@ -195,7 +194,7 @@ async def test_redeem_fails_when_named_role_is_gone(env):
 
 
 async def test_non_admin_cannot_grant_administrator(env):
-    c, _srv, auth = env
+    c, srv, auth = env
     created = await c.post(
         "/api/users",
         headers=auth,
@@ -222,6 +221,33 @@ async def test_non_admin_cannot_grant_administrator(env):
         json={"role": "admin"},
     )
     assert denied_invite.status_code == 403, denied_invite.text
+
+    role = await c.post(
+        "/api/users/roles",
+        headers=auth,
+        json={"user_role_name": "Browser access", "permissions": ["browser"]},
+    )
+    assert role.status_code == 201, role.text
+    browser_role_id = role.json()["user_role_id"]
+    for role_id in ("admin", browser_role_id, None):
+        invited = await c.post("/api/users/invites", headers=auth, json={"role": role_id})
+        assert invited.status_code == 201, invited.text
+        path = f"/api/users/invites/{invited.json()['id']}"
+        if role_id == browser_role_id:
+            # Legacy invitations stored the role name only.
+            with srv.services.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE user_invites SET role = NULL WHERE id = ?", (invited.json()["id"],)
+                )
+        disabled = await c.patch(path, headers=clerk, json={"enabled": False})
+        assert disabled.status_code == 200, disabled.text
+        assert disabled.json()["status"] == "disabled"
+
+        reenabled = await c.patch(path, headers=clerk, json={"enabled": True})
+        assert reenabled.status_code == (200 if role_id is None else 403), reenabled.text
+        admin_enabled = await c.patch(path, headers=auth, json={"enabled": True})
+        assert admin_enabled.status_code == 200, admin_enabled.text
+        assert admin_enabled.json()["status"] == "active"
 
     target = created.json()["id"]
     denied_patch = await c.patch(
@@ -388,6 +414,49 @@ async def test_role_permission_edits_reach_its_accounts(env):
         "seo",
     ]
     assert (await c.get("/api/auth/me", headers=erin)).json()["permissions"] == ["seo"]
+
+
+async def test_role_limit_edits_reach_its_accounts_but_keep_their_own_limits(env):
+    c, _srv, auth = env
+    role = await c.post(
+        "/api/users/roles",
+        headers=auth,
+        json={
+            "user_role_name": "限额",
+            "permissions": [],
+            "policies": [
+                {"name": "token_quota", "value": "1000"},
+                {"name": "max_agents", "value": "3"},
+            ],
+        },
+    )
+    assert role.status_code == 201, role.text
+    role_id = role.json()["user_role_id"]
+    made = await c.post(
+        "/api/users",
+        headers=auth,
+        json={"username": "hal", "password": TEST_PASSWORD, "role": role_id},
+    )
+    assert made.status_code == 201, made.text
+    uid = made.json()["id"]
+    own = await c.patch(f"/api/users/{uid}", headers=auth, json={"token_quota": 50})
+    assert own.status_code == 200, own.text
+
+    edited = await c.patch(
+        f"/api/users/roles/{role_id}",
+        headers=auth,
+        json={
+            "policies": [
+                {"name": "token_quota", "value": "1000"},
+                {"name": "max_agents", "value": "5"},
+            ]
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    row = (await c.get(f"/api/users/{uid}", headers=auth)).json()
+    # The changed limit reaches the account; the one the role kept stays the account's own.
+    assert row["max_agents"] == 5
+    assert row["token_quota"] == 50
 
 
 async def test_role_hidden_expert_tabs_reach_its_accounts(env):
@@ -999,3 +1068,172 @@ async def test_role_monthly_budget_reaches_invited_accounts(env):
     users = (await c.get("/api/users", headers=auth)).json()
     rows = users["items"] if isinstance(users, dict) else users
     assert next(u for u in rows if u["username"] == "budget")["monthly_budget_usd"] == 5.0
+
+
+async def test_create_user_bootstraps_selected_expert(env):
+    c, _srv, auth = env
+    created = await c.post(
+        "/api/users",
+        headers=auth,
+        json={
+            "username": "with_expert",
+            "password": TEST_PASSWORD,
+            "role": "user",
+            "create_default_expert": True,
+            "expert_template_id": "general-assistant",
+        },
+    )
+    assert created.status_code == 201, created.text
+    user_id = created.json()["id"]
+    agents = await c.get("/api/agents", headers=auth, params={"scope": "all"})
+    assert agents.status_code == 200, agents.text
+    owned = [row for row in agents.json() if row["user_id"] == user_id]
+    assert len(owned) == 1
+    assert owned[0]["template_name"] == "general-assistant"
+
+
+async def test_create_user_keeps_user_when_expert_template_missing(env):
+    c, _srv, auth = env
+    created = await c.post(
+        "/api/users",
+        headers=auth,
+        json={
+            "username": "no_expert",
+            "password": TEST_PASSWORD,
+            "role": "user",
+            "create_default_expert": True,
+            "expert_template_id": "not-a-real-template",
+        },
+    )
+    assert created.status_code == 201, created.text
+    listed = await c.get("/api/users", headers=auth)
+    assert any(item["username"] == "no_expert" for item in listed.json())
+    agents = await c.get("/api/agents", headers=auth, params={"scope": "all"})
+    owned = [row for row in agents.json() if row["user_id"] == created.json()["id"]]
+    assert owned == []
+
+
+async def test_allowed_backend_types_limit_expert_create(env):
+    c, _srv, auth = env
+    created = await c.post(
+        "/api/users/roles",
+        headers=auth,
+        json={
+            "user_role_name": "沙箱",
+            "permissions": ["browser"],
+            "policies": [
+                {"name": "allowed_backend_types", "value": "docker,opensandbox,filesystem"},
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["allowed_backend_types"] == ["filesystem", "docker", "opensandbox"]
+    assert created.json()["policies"] == [
+        {"name": "allowed_backend_types", "value": "filesystem,docker,opensandbox"},
+    ]
+
+    unknown = await c.post(
+        "/api/users/roles",
+        headers=auth,
+        json={
+            "user_role_name": "坏类型",
+            "permissions": ["browser"],
+            "policies": [{"name": "allowed_backend_types", "value": "docker,nope"}],
+        },
+    )
+    assert unknown.status_code == 400, unknown.text
+
+    user = await c.post(
+        "/api/users",
+        headers=auth,
+        json={
+            "username": "boxed",
+            "password": TEST_PASSWORD,
+            "role": created.json()["user_role_id"],
+            "create_default_expert": False,
+        },
+    )
+    assert user.status_code == 201, user.text
+    assert user.json()["allowed_backend_types"] == ["filesystem", "docker", "opensandbox"]
+
+    token = await login(c, username="boxed", password=TEST_PASSWORD)
+    me = await c.get("/api/auth/me", headers=bearer(token))
+    assert me.status_code == 200, me.text
+    assert me.json()["allowed_backend_types"] == ["filesystem", "docker", "opensandbox"]
+    user_auth = bearer(token)
+
+    denied = await c.post(
+        "/api/agents",
+        headers=user_auth,
+        json={
+            "name": "host",
+            "config": {"backend": {"type": "local_shell", "root_dir": "/", "virtual_mode": True}},
+        },
+    )
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"]["code"] == "BACKEND_TYPE_NOT_ALLOWED"
+
+    omitted = await c.post(
+        "/api/agents",
+        headers=user_auth,
+        json={"name": "omitted", "config": {}},
+    )
+    assert omitted.status_code == 403, omitted.text
+    assert omitted.json()["error"]["code"] == "BACKEND_TYPE_NOT_ALLOWED"
+
+    created_agent = await c.post(
+        "/api/agents",
+        headers=user_auth,
+        json={
+            "name": "files",
+            "config": {"backend": {"type": "filesystem", "root_dir": "/", "virtual_mode": True}},
+        },
+    )
+    assert created_agent.status_code == 201, created_agent.text
+    agent_id = created_agent.json()["agent_id"]
+
+    kept = await c.patch(
+        f"/api/agents/{agent_id}",
+        headers=user_auth,
+        json={
+            "name": "files-renamed",
+            "config": {"backend": {"type": "filesystem", "root_dir": "/", "virtual_mode": True}},
+        },
+    )
+    assert kept.status_code == 200, kept.text
+
+    tightened = await c.patch(
+        f"/api/users/{user.json()['id']}",
+        headers=auth,
+        json={"allowed_backend_types": ["docker"]},
+    )
+    assert tightened.status_code == 200, tightened.text
+    assert tightened.json()["allowed_backend_types"] == ["docker"]
+
+    still_kept = await c.patch(
+        f"/api/agents/{agent_id}",
+        headers=user_auth,
+        json={
+            "name": "files-kept",
+            "config": {"backend": {"type": "filesystem", "root_dir": "/", "virtual_mode": True}},
+        },
+    )
+    assert still_kept.status_code == 200, still_kept.text
+
+    switched = await c.patch(
+        f"/api/agents/{agent_id}",
+        headers=user_auth,
+        json={
+            "config": {"backend": {"type": "local_shell", "root_dir": "/", "virtual_mode": True}},
+        },
+    )
+    assert switched.status_code == 403, switched.text
+    assert switched.json()["error"]["code"] == "BACKEND_TYPE_NOT_ALLOWED"
+
+    cleared = await c.patch(
+        f"/api/users/{user.json()['id']}",
+        headers=auth,
+        json={"role": "user"},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["allowed_backend_types"] is None

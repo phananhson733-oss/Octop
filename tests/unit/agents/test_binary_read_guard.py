@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from langchain_core.messages import HumanMessage
+from langgraph.prebuilt.tool_node import ToolCallRequest
 
 from octop.infra.agents.middleware.binary_read_guard import (
     BinaryReadGuardMiddleware,
+    _workspace_path,
     read_file_block_reason,
 )
 
@@ -17,56 +19,174 @@ def test_blocks_inbound_pdf() -> None:
     reason = read_file_block_reason("inbound/01KWB9MG2Z570P7QB367KDJ75R.pdf")
     assert reason is not None
     assert "pdf" in reason.lower()
-    assert "execute_shell_command" in reason
+
+
+@pytest.mark.parametrize(
+    ("path", "media_type"),
+    [
+        ("docs/report.pdf", ""),
+        ("archive.zip", ""),
+        ("clip.dat", "video/mp4"),
+        ("inbound/payload.unknown", "application/octet-stream"),
+    ],
+)
+def test_binary_read_guidance_uses_current_shell_tool(path: str, media_type: str) -> None:
+    reason = read_file_block_reason(path, media_type=media_type)
+    assert reason is not None
+    assert "`execute`" in reason
+    assert "execute_shell_command" not in reason
 
 
 def test_allows_inbound_txt() -> None:
     assert read_file_block_reason("inbound/01JTEST.txt") is None
 
 
+def test_allows_inbound_log() -> None:
+    assert read_file_block_reason("inbound/1793071556_octop.log") is None
+
+
+def test_allows_unlisted_text_suffix() -> None:
+    assert read_file_block_reason("inbound/1793071556_app.conf") is None
+
+
+def test_allows_text_suffix_labeled_octet_stream() -> None:
+    assert (
+        read_file_block_reason(
+            "inbound/1793071556_app.conf",
+            media_type="application/octet-stream",
+        )
+        is None
+    )
+
+
+def test_blocks_unlabeled_unknown_inbound_suffix() -> None:
+    reason = read_file_block_reason(
+        "inbound/payload.unknown",
+        media_type="application/octet-stream",
+    )
+    assert reason is not None
+    assert "inbound attachment" in reason
+
+
+def test_blocks_inbound_without_suffix() -> None:
+    assert read_file_block_reason("inbound/payload") is not None
+
+
+def test_allows_unknown_inbound_suffix_with_text_media() -> None:
+    assert read_file_block_reason("inbound/notes.go", media_type="text/x-go") is None
+
+
+def test_allows_workspace_file_with_unknown_suffix() -> None:
+    assert (
+        read_file_block_reason(
+            "src/payload.unknown",
+            media_type="application/octet-stream",
+        )
+        is None
+    )
+
+
+def test_allows_workspace_image_for_multimodal_read() -> None:
+    assert read_file_block_reason("inbound/1793071556_shot.png") is None
+    assert read_file_block_reason("/home/octop/agents/W8DWAJ/inbound/shot.jpg") is None
+    assert read_file_block_reason("notes.webp", media_type="image/webp") is None
+
+
+def test_image_mime_does_not_unblock_non_image_binary() -> None:
+    reason = read_file_block_reason("upload.bin", media_type="image/png")
+    assert reason is not None
+    assert "binary file" in reason
+
+
+def test_blocks_binary_mime_with_an_unknown_extension() -> None:
+    reason = read_file_block_reason(
+        "inbound/1793071556_upload.dat",
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+    assert reason is not None
+    assert "binary attachment" in reason
+
+
+@pytest.mark.parametrize(
+    ("path", "media_type"),
+    [
+        ("/var/tmp/work/clip.mp4", ""),
+        ("inbound/01JTEST.MOV", ""),
+        ("ep01.mp3", ""),
+        ("voice.m4a", "application/octet-stream"),
+    ],
+)
+def test_blocks_video_and_audio_by_extension(path: str, media_type: str) -> None:
+    reason = read_file_block_reason(path, media_type=media_type)
+    assert reason is not None
+    assert "video/audio" in reason
+    assert "`execute`" in reason
+
+
 def test_blocks_pdf_anywhere() -> None:
     assert read_file_block_reason("docs/report.pdf") is not None
 
 
-def test_blocks_images_by_default() -> None:
-    assert read_file_block_reason("/var/tmp/work/visual/ep01_0-130.jpg") is not None
+def test_workspace_path_accepts_inbound_prefix() -> None:
+    assert _workspace_path("inbound/1793159656_iron-man.pptx") == "inbound/1793159656_iron-man.pptx"
 
 
-def test_allows_images_for_image_models() -> None:
-    assert read_file_block_reason("/var/tmp/work/visual/ep01_0-130.jpg", allow_images=True) is None
-    assert read_file_block_reason("docs/report.pdf", allow_images=True) is not None
-
-
-def test_blocks_video_and_audio_even_for_image_models() -> None:
-    for path in ("/var/tmp/work/clip.mp4", "inbound/01JTEST.MOV", "ep01.mp3", "voice.m4a"):
-        reason = read_file_block_reason(path, allow_images=True)
-        assert reason is not None
-        assert "video/audio" in reason
-
-
-async def test_guard_follows_the_threads_last_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    from langchain_core.messages import ToolMessage
-
-    from octop.infra.agents.middleware import binary_read_guard
-
-    monkeypatch.setattr(binary_read_guard, "_thread_id", lambda: "thr_1")
-    guard = BinaryReadGuardMiddleware()
-    call = SimpleNamespace(
-        tool_call={"name": "read_file", "args": {"file_path": "frame.jpg"}, "id": "c1"}
+def test_workspace_path_strips_virtual_prefix() -> None:
+    assert (
+        _workspace_path("/.octop/workspaces/C10WX7/inbound/1793159656_iron-man.pptx")
+        == "inbound/1793159656_iron-man.pptx"
     )
-    read = ToolMessage(content="image", tool_call_id="c1")
 
-    async def tool_handler(_request: Any) -> ToolMessage:
-        return read
 
-    async def model_handler(_request: Any) -> str:
-        return "ok"
+@pytest.mark.asyncio
+async def test_inbound_pptx_is_blocked_without_reading() -> None:
+    request = ToolCallRequest(
+        tool_call={
+            "name": "read_file",
+            "args": {"file_path": "inbound/1793159656_iron-man.pptx"},
+            "id": "call-1",
+        },
+        tool=None,
+        state={
+            "messages": [
+                HumanMessage(
+                    content="看看",
+                    additional_kwargs={
+                        "octop_inbound_attachments": [
+                            {
+                                "workspace_path": "/.octop/workspaces/C10WX7/inbound/1793159656_iron-man.pptx",
+                                "media_type": (
+                                    "application/vnd.openxmlformats-officedocument"
+                                    ".presentationml.presentation"
+                                ),
+                            }
+                        ]
+                    },
+                )
+            ]
+        },
+        runtime=None,  # type: ignore[arg-type]
+    )
+    handler = AsyncMock()
 
-    def model_with(inputs: set[str]) -> Any:
-        return SimpleNamespace(model=SimpleNamespace(_harness_supported_input=inputs))
+    result = await BinaryReadGuardMiddleware().awrap_tool_call(request, handler)
 
-    assert (await guard.awrap_tool_call(call, tool_handler)).status == "error"  # type: ignore[arg-type]
-    await guard.awrap_model_call(model_with({"text", "image"}), model_handler)  # type: ignore[arg-type]
-    assert await guard.awrap_tool_call(call, tool_handler) is read  # type: ignore[arg-type]
-    await guard.awrap_model_call(model_with({"text"}), model_handler)  # type: ignore[arg-type]
-    assert (await guard.awrap_tool_call(call, tool_handler)).status == "error"  # type: ignore[arg-type]
+    handler.assert_not_awaited()
+    assert getattr(result, "status", None) == "error"
+    assert "binary" in str(getattr(result, "content", "")).lower()
+
+
+@pytest.mark.asyncio
+async def test_inbound_text_still_reaches_read_file() -> None:
+    request = ToolCallRequest(
+        tool_call={"name": "read_file", "args": {"file_path": "inbound/notes.txt"}, "id": "call-1"},
+        tool=None,
+        state={},
+        runtime=None,  # type: ignore[arg-type]
+    )
+    handler = AsyncMock(return_value="ok")
+
+    result = await BinaryReadGuardMiddleware().awrap_tool_call(request, handler)
+
+    assert result == "ok"
+    assert handler.await_args.args[0] is request

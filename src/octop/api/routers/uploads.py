@@ -105,6 +105,14 @@ async def _store_file(
     return _attachment_payload(agent_id, stored)
 
 
+def _schedule_workspace_archive(server: Any, agent_id: str) -> None:
+    app_runtime = getattr(server, "app_runtime", None)
+    registry = getattr(app_runtime, "agent_registry", None)
+    schedule_archive = getattr(registry, "schedule_workspace_archive", None)
+    if callable(schedule_archive):
+        schedule_archive(agent_id)
+
+
 @router.post("/agents/{agent_id}/upload", summary="Upload a chat attachment")
 async def upload_attachment(
     agent_id: str,
@@ -117,7 +125,7 @@ async def upload_attachment(
     max_bytes = _max_upload_bytes(server)
     source = await chunked_upload_store().spool(file, max_bytes=max_bytes)
     try:
-        return await _store_file(
+        payload = await _store_file(
             ws,
             agent_id,
             source,
@@ -128,6 +136,8 @@ async def upload_attachment(
         )
     finally:
         await asyncio.to_thread(source.unlink, missing_ok=True)
+    _schedule_workspace_archive(server, agent_id)
+    return payload
 
 
 # ----- Chunked upload (large files, each request below proxy body limits) -----
@@ -288,7 +298,7 @@ async def complete_chunked_upload(
     store = chunked_upload_store()
 
     async def persist(assembled: Path) -> dict[str, str]:
-        return await _store_file(
+        payload = await _store_file(
             ws,
             agent_id,
             assembled,
@@ -301,6 +311,8 @@ async def complete_chunked_upload(
             ),
             preserve_source=True,
         )
+        _schedule_workspace_archive(server, agent_id)
+        return payload
 
     return await asyncio.shield(store.complete(upload, persist))
 
