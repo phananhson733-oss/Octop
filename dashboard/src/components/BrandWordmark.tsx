@@ -1,10 +1,12 @@
 import type { CSSProperties } from "react";
 
+import { publicUrl } from "../utils/publicUrl";
+
 export const BRAND_NAME = "GGwork";
 
 /** Transparent GenGrowth mark; the 64px tier keeps its optical weight at small sizes. */
 export function brandMarkSrc(size: number): string {
-  return size <= 36 ? "/logo-mark-64.png" : "/logo-mark-256.png";
+  return publicUrl(size <= 36 ? "logo-mark-64.png" : "logo-mark-256.png");
 }
 
 interface BrandWordmarkProps {

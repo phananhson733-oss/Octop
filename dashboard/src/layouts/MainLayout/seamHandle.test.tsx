@@ -44,6 +44,7 @@ vi.mock("../../components/RequirePermission", () => ({
 }));
 vi.mock("../../utils/permissions", () => ({
   routeNeedsPermission: () => false,
+  navKeyVisible: () => true,
 }));
 
 vi.mock("../../routes", () => ({
@@ -52,6 +53,7 @@ vi.mock("../../routes", () => ({
     { path: "/tasks", element: <div data-testid="tasks-page" /> },
   ],
   resolveSelectedKey: (path: string) => path.slice(1),
+  routeNavKey: (path: string) => path.slice(1),
   FULLSCREEN_PATHS: new Set(["/chat"]),
   MOBILE_FULLSCREEN_PATHS: new Set(["/chat"]),
   SELF_HEADER_PATHS: new Set(["/chat"]),

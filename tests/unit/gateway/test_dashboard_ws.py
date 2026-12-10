@@ -670,6 +670,7 @@ async def test_iter_turn_chunks_answers_ask_on_same_dashboard_thread() -> None:
         yield {"type": "token", "content": "answered"}
 
     agent_manager = MagicMock()
+    agent_manager.assert_user_can_invoke = AsyncMock()
     agent_manager.stream = _stream
     agent_manager.resume_hitl = _resume
     agent_manager.merge_turn_mcp_servers = MagicMock(return_value=None)
@@ -751,6 +752,7 @@ async def test_iter_turn_chunks_does_not_answer_ask_on_other_dashboard_thread() 
         yield {"type": "token", "content": "fresh turn on new chat"}
 
     agent_manager = MagicMock()
+    agent_manager.assert_user_can_invoke = AsyncMock()
     agent_manager.stream = _stream
     agent_manager.merge_turn_mcp_servers = MagicMock(return_value=None)
     agent_manager.prepare_chat_mcp = AsyncMock(return_value=[])

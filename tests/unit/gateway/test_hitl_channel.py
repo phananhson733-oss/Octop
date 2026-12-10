@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from octop_gateway.models import MessageEvent, MessageEventType, TextContent
@@ -1126,6 +1126,7 @@ async def test_im_phrase_approves_without_slash() -> None:
         yield {"type": "token", "content": "done", "node": "agent"}
 
     agent_manager = MagicMock()
+    agent_manager.assert_user_can_invoke = AsyncMock()
     agent_manager.resume_hitl = _resume
     agent_manager.octop_config = SimpleNamespace(default_timezone="Asia/Shanghai")
     thread_registry = MagicMock()
@@ -1191,6 +1192,7 @@ async def test_im_phrase_does_not_steal_question_answer() -> None:
         yield {"type": "token", "content": "ok", "node": "agent"}
 
     agent_manager = MagicMock()
+    agent_manager.assert_user_can_invoke = AsyncMock()
     agent_manager.resume_hitl = _resume
     agent_manager.octop_config = SimpleNamespace(default_timezone="Asia/Shanghai")
     thread_registry = MagicMock()
@@ -1354,6 +1356,7 @@ async def test_im_approval_resume_records_turn_duration() -> None:
         yield {"type": "token", "content": "done", "node": "agent"}
 
     agent_manager = MagicMock()
+    agent_manager.assert_user_can_invoke = AsyncMock()
     agent_manager.resume_hitl = _resume
     appended: list[list[object]] = []
     thread_message_repo = MagicMock()
@@ -1443,6 +1446,7 @@ async def test_cli_phrase_approves_without_starting_a_new_turn() -> None:
         yield {"type": "token", "content": "done", "node": "agent"}
 
     agent_manager = MagicMock()
+    agent_manager.assert_user_can_invoke = AsyncMock()
     agent_manager.resume_hitl = _resume
     processor, _registry = _phrase_processor(coordinator, agent_manager)
     chunks = [chunk async for chunk in processor.iter_turn_chunks(_phrase_message("本对话都允许"))]
@@ -1472,6 +1476,7 @@ async def test_reset_phrase_clears_bypass_and_leaves_pending() -> None:
         review_configs=None,
     )
     agent_manager = MagicMock()
+    agent_manager.assert_user_can_invoke = AsyncMock()
     processor, _registry = _phrase_processor(coordinator, agent_manager)
     events = [ev async for ev in processor(_phrase_message("恢复每次审批"))]
     assert agent_manager.resume_hitl.called is False
@@ -1487,6 +1492,7 @@ async def test_reset_phrase_without_pending_clears_bypass() -> None:
     coordinator = HitlChannelCoordinator()
     coordinator.session_policies.set("thr1", {"mode": "allow_all"})
     agent_manager = MagicMock()
+    agent_manager.assert_user_can_invoke = AsyncMock()
     processor, _registry = _phrase_processor(coordinator, agent_manager)
     events = [ev async for ev in processor(_phrase_message("ask again"))]
     assert agent_manager.stream.called is False

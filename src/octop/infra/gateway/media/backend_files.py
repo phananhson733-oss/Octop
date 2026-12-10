@@ -79,6 +79,13 @@ def _temp_root_prefixes() -> tuple[str, ...]:
         with contextlib.suppress(OSError, ValueError):
             roots.append(os.path.realpath(tempfile.gettempdir()))
         roots.extend(("/tmp", "/private/tmp"))
+    # GGwork: scratch directories outside OS temp whose files an agent may hand to
+    # the user (the clip experts render into /var/tmp/short-drama). Same rules as
+    # temp: regular files only, and the system / control-plane denials still apply.
+    for extra in os.environ.get("OCTOP_EXTRA_HOST_FILE_ROOTS", "").split(os.pathsep):
+        if extra.strip() and os.path.isabs(extra.strip()):
+            with contextlib.suppress(OSError, ValueError):
+                roots.append(os.path.realpath(extra.strip()))
     seen: list[str] = []
     for root in roots:
         if not root:
@@ -629,14 +636,6 @@ def host_path_forms(raw: str) -> list[str]:
             todo.append(s[2:])
         todo.append(s.lstrip("/"))
     return hosts
-
-
-def _is_under(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
 
 
 def is_admin_only_host_path(path: str, *, workspace: Path) -> bool:

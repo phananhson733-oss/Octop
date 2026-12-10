@@ -1184,6 +1184,7 @@ class AgentManager:
                     spec.user_id,
                     _stored_id_list(knowledge_ids_json),
                 )
+
             def insert_row(conn: Any = None) -> None:
                 self._repos.agent_repo.create(
                     agent_id=agent_id,

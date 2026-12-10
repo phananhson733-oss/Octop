@@ -167,14 +167,18 @@ function ThemedApp() {
               colorSuccessBg: "rgba(34, 197, 94, 0.1)",
               colorSuccessBorder: "rgba(34, 197, 94, 0.28)",
             },
-            Button: {
-              /* Match --fn-btn-solid-* (soft off-white, not pure #fff glare). */
-              colorPrimary: "#e8e8ed",
-              colorPrimaryHover: "#f3f3f7",
-              colorPrimaryActive: "#dedee6",
-              primaryColor: "#0a0a0a",
-              primaryShadow: "none",
-            },
+            /* GGwork: the GenGrowth palette keeps green primary buttons (brand token). */
+            Button:
+              palette === "gengrowth"
+                ? { primaryShadow: "none" }
+                : {
+                    /* Match --fn-btn-solid-* (soft off-white, not pure #fff glare). */
+                    colorPrimary: "#e8e8ed",
+                    colorPrimaryHover: "#f3f3f7",
+                    colorPrimaryActive: "#dedee6",
+                    primaryColor: "#0a0a0a",
+                    primaryShadow: "none",
+                  },
             ...(palette === "rose"
               ? {
                   Switch: {
@@ -207,12 +211,15 @@ function ThemedApp() {
               marginXS: 4,
               marginSM: 10,
             },
-            Button: {
-              colorPrimary: "#000000",
-              colorPrimaryHover: "rgba(0, 0, 0, 0.8)",
-              colorPrimaryActive: "rgba(0, 0, 0, 0.9)",
-              primaryShadow: "none",
-            },
+            Button:
+              palette === "gengrowth"
+                ? { primaryShadow: "none" }
+                : {
+                    colorPrimary: "#000000",
+                    colorPrimaryHover: "rgba(0, 0, 0, 0.8)",
+                    colorPrimaryActive: "rgba(0, 0, 0, 0.9)",
+                    primaryShadow: "none",
+                  },
             Tabs: {
               itemColor: "rgba(0, 0, 0, 0.7)",
               itemSelectedColor: "rgba(0, 0, 0, 0.9)",

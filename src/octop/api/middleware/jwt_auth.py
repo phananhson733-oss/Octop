@@ -70,7 +70,9 @@ def install(app: Any, server: Any) -> None:
             scope = await asyncio.get_running_loop().run_in_executor(
                 None, scope_of, server, request.state.octop_user
             )
-            if scope is not None and not scope_allows(scope, request.method, path):
+            if scope is not None and not scope_allows(
+                scope, request.method, path, request.state.octop_user.id
+            ):
                 raise forbidden()
             request.state.octop_api_scope = scope
         except OctopError as exc:

@@ -45,16 +45,28 @@ async def _interrupted_thread_events() -> list[dict[str, Any]]:
     return [event async for event in protocol.stream([HumanMessage("third", id="h3")], config)]
 
 
+# What the PatchToolCallsMiddleware rewrite used to stream on deepagents 0.7.16 /
+# langgraph 1.2.11 / octop-harness 1.0.4: every earlier reply and its usage, tagged
+# with the middleware hook node.
+_HOOK = "PatchToolCallsMiddleware.before_agent"
+_REPLAYED: list[dict[str, Any]] = [
+    {"type": "token", "content": "OLD REPLY ONE", "node": _HOOK},
+    {"type": "usage", "usage": _OLD_USAGE, "node": _HOOK},
+    {"type": "token", "content": "OLD REPLY TWO", "node": _HOOK},
+]
+
+
 def _text(events: list[dict[str, Any]]) -> str:
     return "".join(str(e.get("content") or "") for e in events if e.get("type") == "token")
 
 
 @pytest.mark.asyncio
 async def test_patched_history_is_not_streamed_again() -> None:
-    events = await _interrupted_thread_events()
-    # Without the filter the pinned harness replays every earlier reply and its usage.
-    assert "OLD REPLY ONE" in _text(events)
-    assert any(e.get("type") == "usage" and _replayed_by_middleware(e) for e in events)
+    live = await _interrupted_thread_events()
+    # The current stack (deepagents 0.7.35, langgraph 1.2.20, octop-harness 1.0.15) no
+    # longer streams the patched history; the filter stays as a guard if it comes back.
+    assert "OLD REPLY" not in _text(live)
+    events = [live[0], *_REPLAYED, *live[1:]]
 
     kept = [e for e in events if not _replayed_by_middleware(e)]
     assert _text(kept) == "fresh reply"
@@ -75,7 +87,8 @@ def test_only_message_events_from_middleware_hooks_are_dropped() -> None:
 
 @pytest.mark.asyncio
 async def test_closing_manager_stream_drops_replayed_events() -> None:
-    events = await _interrupted_thread_events()
+    live = await _interrupted_thread_events()
+    events = [live[0], *_REPLAYED, *live[1:]]
 
     async def agent_stream(_: Any, **__: Any) -> AsyncGenerator[Any, None]:
         for event in events:

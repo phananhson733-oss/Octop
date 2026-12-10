@@ -1741,7 +1741,9 @@ function ChatPageInner() {
                   loading={agentsLoading}
                   canConfigureModels={canConfigureModels}
                 />
-              ) : showWelcome && modelsReady && availableModels.length === 0 ? (
+              ) : showWelcome &&
+                (modelsReady || modelsLoadFailed) &&
+                availableModels.length === 0 ? (
                 <ModelConfigEmpty
                   canConfigure={canConfigureModels}
                   loadFailed={modelsLoadFailed}
@@ -2030,7 +2032,7 @@ function ChatPageInner() {
             ) : null}
             {!showWelcome &&
             !isManagedChat &&
-            modelsReady &&
+            (modelsReady || modelsLoadFailed) &&
             availableModels.length === 0 ? (
               <div className={styles.modelConfigDock}>
                 <div className={styles.modelConfigDockInner}>

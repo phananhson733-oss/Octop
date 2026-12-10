@@ -1,4 +1,5 @@
 import { request, requestUpload, getAuthStorageIdentity } from "../request";
+import { ApiResponseError } from "../responseError";
 
 export interface UploadResponse {
   path: string;
@@ -66,6 +67,8 @@ function sleep(ms: number): Promise<void> {
 
 /** The server no longer has this session (expired, cancelled, another user's). */
 function isGone(err: unknown): boolean {
+  if (err instanceof ApiResponseError)
+    return err.status === 403 || err.status === 404;
   return err instanceof Error && /^Request failed: 40[34]\b/.test(err.message);
 }
 

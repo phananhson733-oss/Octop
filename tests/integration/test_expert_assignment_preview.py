@@ -204,6 +204,7 @@ async def test_incomplete_workspace_stays_blocked_after_other_assignment(
 async def test_changed_template_bytes_after_apply_preflight_are_rejected(
     env_with_agent, monkeypatch
 ):
+    from octop.infra.db.repos.control_files import ControlFileRepo
     from octop.infra.users import expert_assignment
 
     client, server, admin, source = env_with_agent
@@ -223,8 +224,12 @@ async def test_changed_template_bytes_after_apply_preflight_are_rejected(
     stage = expert_assignment._stage
 
     def change_files_before_copy(services, template, directory, version):
-        # The database row and its timestamp stay identical.
-        (services.paths.published_experts_dir / template / "changed.txt").write_text("changed")
+        # The database row and its timestamp stay identical; only the stored snapshot changes.
+        repo = services.control_file_repo
+        files = repo.list_files(ControlFileRepo.PUBLISHED_EXPERT, template)
+        repo.replace_tree(
+            ControlFileRepo.PUBLISHED_EXPERT, template, [*files, ("changed.txt", b"changed")]
+        )
         return stage(services, template, directory, version)
 
     monkeypatch.setattr(expert_assignment, "_stage", change_files_before_copy)

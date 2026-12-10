@@ -40,8 +40,6 @@ _ACCOUNT: tuple[_Route, ...] = (
     _route("POST", r"/api/auth/change-password"),
     _route("POST", r"/api/auth/me/avatar"),
     _route("DELETE", r"/api/auth/me/avatar"),
-    # The route itself serves only the caller's own portrait without ``users``.
-    _route("GET", r"/api/users/\d+/avatar"),
     _route("GET", r"/api/preferences"),
     _route("PATCH", r"/api/preferences"),
     _route("GET", r"/api/settings/capabilities"),
@@ -57,9 +55,17 @@ _ROUTES: dict[str, tuple[_Route, ...]] = {
 }
 
 
-def scope_allows(scope: str, method: str, path: str) -> bool:
+# Any signed-in account may read any portrait (shared conversations show each sender);
+# a scoped account has no conversations, so it reads only its own.
+_OWN_AVATAR = re.compile(r"/api/users/(\d+)/avatar")
+
+
+def scope_allows(scope: str, method: str, path: str, user_id: int | None = None) -> bool:
     """Whether ``scope`` reaches the route. An unknown scope may only sign out."""
     method = "GET" if method == "HEAD" else method
+    avatar = _OWN_AVATAR.fullmatch(path)
+    if scope in _ROUTES and method == "GET" and avatar is not None:
+        return user_id is not None and avatar.group(1) == str(user_id)
     return any(
         method == allowed and pattern.fullmatch(path)
         for allowed, pattern in _ROUTES.get(scope, (_SIGN_OUT,))

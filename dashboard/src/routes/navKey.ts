@@ -21,6 +21,7 @@ export const pathToKey: Record<string, string> = {
   "/personalization/memory": "personalization",
   "/skills": "personalization",
   "/token-usage": "token-usage",
+  "/tokens": "personalization",
   "/agent-config": "agent-config",
   // Control
   "/acp": "acp",
@@ -28,6 +29,7 @@ export const pathToKey: Record<string, string> = {
   "/workbench": "workbench",
   "/workbench/terminal": "workbench",
   "/workbench/browser": "workbench",
+  "/workbench/cloud": "workbench",
   "/terminal": "workbench",
   "/remote-browser": "workbench",
   "/remote-desktop": "remote-desktop",
@@ -40,6 +42,7 @@ export const pathToKey: Record<string, string> = {
   "/subagents": "personalization",
   "/mbti": "personalization",
   "/memory": "personalization",
+  "/admin/memory": "personalization",
   // Admin
   "/admin/models": "models",
   // Admin

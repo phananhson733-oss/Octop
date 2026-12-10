@@ -60,8 +60,8 @@ async def test_resume_turn_saves_the_turn_a_killed_process_lost(tmp_path: Path) 
     repo.append_if_ready("thr", [_row("u1", "human", "old"), _row("a1", "ai", "old answer")])
     processor = _processor(repo)
 
-    tracker = await processor._begin_history(
-        "agt", "thr", {"messages": [{"role": "user", "content": "resume", "id": "u3"}]}
+    tracker = await processor._plain_history_tracker(
+        "thr", {"messages": [{"role": "user", "content": "resume", "id": "u3"}]}
     )
     state = [
         {"role": "user", "content": "old", "id": "u1"},
@@ -84,6 +84,6 @@ async def test_anchor_lookup_failure_falls_back_to_latest_user_turn() -> None:
     repo.last_message_id.side_effect = RuntimeError("db down")
     processor = _processor(repo)
 
-    tracker = await processor._begin_history("agt", "thr", {"messages": []})
+    tracker = await processor._plain_history_tracker("thr", {"messages": []})
 
     assert tracker.anchor_message_id is None

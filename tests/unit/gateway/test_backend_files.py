@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -117,3 +118,16 @@ async def test_ensure_workspace_media_host_fallback_when_abs_denied() -> None:
         assert rel is not None
         assert rel.startswith("outbound/")
         assert await workspace.adownload_bytes(rel) == b"\x89PNG\r\n"
+
+
+def test_extra_host_file_roots_join_the_temp_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from octop.infra.gateway.media import backend_files
+
+    clips = tmp_path / "short-drama"
+    clips.mkdir()
+    monkeypatch.setenv("OCTOP_EXTRA_HOST_FILE_ROOTS", f"{clips}{os.pathsep}relative/dir")
+    prefixes = backend_files._temp_root_prefixes()
+    assert str(clips.resolve()) + os.sep in prefixes
+    assert not any(p.rstrip(os.sep).endswith("relative" + os.sep + "dir") for p in prefixes)

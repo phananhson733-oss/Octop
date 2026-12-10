@@ -46,7 +46,8 @@ async def test_logout_revokes_renewals_but_not_another_login(env):
     def short_login(secret, **kwargs):
         return sign_token(secret, **{**kwargs, "ttl_seconds": 10})
 
-    with patch("octop.api.routers.auth.sign_token", side_effect=short_login):
+    # Login mints access tokens through MfaService since upstream 1.0.3.
+    with patch("octop.infra.auth.mfa.service.sign_token", side_effect=short_login):
         first = await login(client)
         second = await login(client)
     assert first != second
@@ -78,7 +79,7 @@ async def test_revocation_receipt_accepts_expired_signature_only_for_revoking(en
 
     import jwt
 
-    from octop.infra.auth.tokens import sign_token
+    from octop.infra.auth.tokens import PURPOSE_ACCESS, sign_token
 
     client, server, _admin = env
     secret = server.services.secret_repo.get("jwt")
@@ -95,7 +96,14 @@ async def test_revocation_receipt_accepts_expired_signature_only_for_revoking(en
         secret,
         algorithm="HS256",
     )
-    renewal = sign_token(secret, sub=1, uname="admin", role="admin", session_id="receipt-family")
+    renewal = sign_token(
+        secret,
+        sub=1,
+        uname="admin",
+        role="admin",
+        purpose=PURPOSE_ACCESS,
+        session_id="receipt-family",
+    )
     other = await login(client)
     assert (await client.get("/api/auth/me", headers=bearer(expired))).status_code == 401
     assert (await client.get("/api/auth/me", headers=bearer(renewal))).status_code == 200

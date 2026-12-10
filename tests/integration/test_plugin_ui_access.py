@@ -3,14 +3,12 @@
 import json
 
 from tests.support.auth import TEST_PASSWORD, bearer, login
+from tests.support.plugins import upload_echo_plugin
 
 
 async def test_plugin_ui_role_revocation_blocks_cached_download(env):
     client, _server, admin = env
-    catalog = (await client.get("/api/plugins/market", headers=admin)).json()
-    plugin = next(p["id"] for p in catalog if not p.get("error"))
-    installed = await client.post(f"/api/plugins/market/{plugin}/install", headers=admin)
-    assert installed.status_code == 200, installed.text
+    plugin = await upload_echo_plugin(client, admin)
     role = await client.post(
         "/api/users/roles",
         headers=admin,
@@ -48,7 +46,8 @@ async def test_plugin_ui_role_revocation_blocks_cached_download(env):
         denied = await client.get(path, headers={**auth, **extra})
         assert denied.status_code == 403, denied.text
     assert (await client.get("/api/plugins", headers=auth)).json() == []
-    assert (await client.get("/api/plugins/market", headers=auth)).json() == []
+    # The market now needs the plugin_market permission, which this role lacks.
+    assert (await client.get("/api/plugins/market", headers=auth)).status_code == 403
     assert (
         await client.get(f"/api/plugins/market/{plugin}/ui/icon.png", headers=auth)
     ).status_code == 403

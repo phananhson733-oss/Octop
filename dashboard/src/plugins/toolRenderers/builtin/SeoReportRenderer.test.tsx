@@ -7,7 +7,10 @@ import { ensureBuiltinToolRenderers } from "../ensureBuiltins";
 import { isPinnedToolUiMessage } from "../isPinnedToolUi";
 
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key, i18n: { language: "zh" } }),
+  useTranslation: () => ({
+    t: (key: string) => key,
+    i18n: { language: "zh", exists: () => false },
+  }),
 }));
 
 const output = JSON.stringify({

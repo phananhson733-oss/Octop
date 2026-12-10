@@ -2,8 +2,9 @@ import { useTranslation } from "react-i18next";
 import { useWelcomeQuickCardsLayout } from "../hooks/useWelcomeQuickCardsLayout";
 import WelcomeQuickCards, { WelcomeQuickCardProbe } from "./WelcomeQuickCards";
 import styles from "../index.module.less";
+import { publicUrl } from "../../../utils/publicUrl";
 
-const MASCOT_SRC = "/logo-mark-256.png";
+const MASCOT_SRC = publicUrl("logo-mark-256.png");
 
 export interface WelcomeQuickCard {
   title: string;

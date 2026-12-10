@@ -10,6 +10,7 @@ import pytest
 
 from octop.api.middleware import api_scope
 from tests.support.auth import bearer, login
+from tests.support.plugins import upload_echo_plugin
 
 _PASSWORD = "TestPass12"
 
@@ -75,7 +76,7 @@ async def test_scoped_account_reaches_only_the_workbench_routes(env):
         denied = await c.request(method, path, headers=cust, json=body)
         assert denied.status_code == 403, (path, denied.text)
 
-    # Own portrait: upload, show, remove. Someone else's stays refused by the route.
+    # Own portrait: upload, show, remove. Someone else's stays refused by the scope.
     me = (await c.get("/api/auth/me", headers=cust)).json()
     png = (
         b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06"
@@ -129,10 +130,7 @@ async def test_scoped_accounts_get_plugin_page_files_only(env):
     from octop.api.routers.plugins import _plugin_manager
 
     c, srv, auth = env
-    catalog = (await c.get("/api/plugins/market", headers=auth)).json()
-    plugin = next(p["id"] for p in catalog if not p.get("error"))
-    installed = await c.post(f"/api/plugins/market/{plugin}/install", headers=auth)
-    assert installed.status_code == 200, installed.text
+    plugin = await upload_echo_plugin(c, auth)
     page = _plugin_manager(srv).plugin_dir(plugin) / "ui" / "scope-page.js"
     page.parent.mkdir(parents=True, exist_ok=True)
     page.write_text("export {}", encoding="utf-8")

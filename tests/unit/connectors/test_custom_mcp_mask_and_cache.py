@@ -426,7 +426,7 @@ async def test_patch_custom_mcp_visibility_owner_triggers_all_users_reload(
     monkeypatch.setattr(connectors_router, "_connector_service", lambda _srv: fake_svc)
 
     body = connectors_router.CustomMcpServerPatchBody(visibility="owner")
-    user = SimpleNamespace(id=1, username="owner")
+    user = SimpleNamespace(id=1, username="owner", is_admin=False)
     await connectors_router.patch_custom_mcp_server("linear", body, user=user, server=MagicMock())
 
     assert scheduled == [(1, True)]

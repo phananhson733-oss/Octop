@@ -403,12 +403,20 @@ def _read_installed_version(plugin_dir: Path) -> str | None:
     return text or None
 
 
+# GGwork: a plugin's ``ui/data`` holds data it exports at runtime (the pick board keeps
+# gigabytes there). It is not plugin code, so it stays out of the control-plane copy and
+# survives a cache rebuild in place.
+_RUNTIME_DATA_DIR = ("ui", "data")
+
+
 def _read_tree(root: Path) -> list[tuple[str, bytes]]:
     payloads: list[tuple[str, bytes]] = []
     if not root.is_dir():
         return payloads
-    for dirpath, _dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):
         current = Path(dirpath)
+        if current.relative_to(root).parts == _RUNTIME_DATA_DIR[:1]:
+            dirnames[:] = [d for d in dirnames if d != _RUNTIME_DATA_DIR[1]]
         for filename in filenames:
             path = current / filename
             try:
@@ -594,6 +602,12 @@ class PluginManager:
                 shutil.rmtree(child, ignore_errors=True)
         for owner in owners:
             dest = self._plugins_dir / owner
+            runtime_data = dest.joinpath(*_RUNTIME_DATA_DIR)
+            kept: Path | None = None
+            if runtime_data.is_dir():
+                kept = self._plugins_dir / f".{owner}.ui-data"
+                shutil.rmtree(kept, ignore_errors=True)
+                runtime_data.rename(kept)
             if dest.exists():
                 shutil.rmtree(dest)
             dest.mkdir(parents=True)
@@ -601,6 +615,9 @@ class PluginManager:
                 target = dest / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(content)
+            if kept is not None:
+                runtime_data.parent.mkdir(parents=True, exist_ok=True)
+                kept.rename(runtime_data)
         marker.write_text(revision, encoding="utf-8")
 
     def _bump_plugin_revision(self) -> None:

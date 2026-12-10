@@ -20,6 +20,7 @@ import {
   type SeoAuditDetail,
 } from "../../../api/modules/seo";
 import { octopThreadsApi } from "../../../api/modules/octopThreads";
+import { ApiResponseError } from "../../../api/responseError";
 import { staticReportHtml } from "./reportPreview";
 
 const translate = vi.hoisted(
@@ -858,8 +859,11 @@ describe("site audit", () => {
       vi.mocked(seoApi.audit)
         .mockResolvedValueOnce(running)
         .mockRejectedValueOnce(
-          new Error(
-            'Request failed: 502 Bad Gateway - {"status":"error","code":502,"message":"Application failed to respond","request_id":"r1"}',
+          // A proxy's own 502 page: a message but no Octop error code.
+          new ApiResponseError(
+            502,
+            { message: "Application failed to respond" },
+            "r1",
           ),
         )
         .mockResolvedValue({ ...running, pages_crawled: 60 });

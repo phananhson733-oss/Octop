@@ -9,6 +9,7 @@ vi.hoisted(() => {
     globalThis.DOMMatrix = class DOMMatrix {} as unknown as typeof DOMMatrix;
   }
 });
+import { BRAND_NAME } from "../components/BrandWordmark";
 import { LayoutModeProvider } from "../context/LayoutModeContext";
 import { LAYOUT_MODE_KEY } from "./layoutModeStorage";
 import Sidebar from "./Sidebar";
@@ -99,9 +100,9 @@ describe("nav rail fold control", () => {
       "var(--window-controls-inset-start, 0px)",
     );
     expect(rail.style.paddingLeft).toBe("");
-    expect(
-      container.querySelector(`.${styles.brandMarkCollapsed}`),
-    ).toBeTruthy();
+    // GGwork shows its own square mark; upstream's logo_mark.svg nudge
+    // (.brandMarkCollapsed) does not apply to it.
+    expect(screen.getByRole("img", { name: BRAND_NAME })).toBeInTheDocument();
   });
 
   it("keeps the mobile close control in its drawer header", async () => {

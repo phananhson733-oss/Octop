@@ -47,17 +47,24 @@ def list_plugins(ctx: click.Context) -> None:
 @click.option("--force", is_flag=True, help="Reinstall if the plugin id already exists.")
 def install_plugin(source: str, force: bool) -> None:
     """Install from a local directory or ZIP URL."""
+    from octop.cli.support.db import open_cli_services
+
     mgr = _manager()
     path = Path(source).expanduser()
-    try:
-        if path.is_dir():
-            loaded = mgr.install_path(path, force=force)
-        elif source.startswith("http://") or source.startswith("https://"):
-            loaded = mgr.install_url(source, force=force)
-        else:
-            raise click.ClickException(f"not a directory or URL: {source}")
-    except OctopError as exc:
-        raise click.ClickException(exc.message) from exc
+    # GGwork: the server loads plugins from the control-plane file table. Writing only the
+    # local directory would leave the stored copy stale, and the next cache rebuild would
+    # bring the old plugin back, so install through the control plane.
+    with open_cli_services() as svc:
+        mgr.attach_control_plane(svc.control_file_repo, svc.settings_repo)
+        try:
+            if path.is_dir():
+                loaded = mgr.install_path(path, force=force)
+            elif source.startswith("http://") or source.startswith("https://"):
+                loaded = mgr.install_url(source, force=force)
+            else:
+                raise click.ClickException(f"not a directory or URL: {source}")
+        except OctopError as exc:
+            raise click.ClickException(exc.message) from exc
     click.echo(f"Installed plugin {loaded.manifest.id} v{loaded.manifest.version}")
     click.echo(
         "Note: if octop run is already running, call POST /api/plugins/reload "

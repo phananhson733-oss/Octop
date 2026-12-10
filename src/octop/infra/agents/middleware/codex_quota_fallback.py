@@ -32,7 +32,7 @@ from octop.infra.agents.providers.codex_chat import CodexChatOpenAI
 from octop.infra.agents.providers.codex_image import USAGE_URL, CodexQuota, parse_usage
 from octop.infra.agents.providers.codex_oauth import (
     build_codex_headers,
-    get_valid_access_token,
+    get_valid_codex_token,
     load_codex_token,
 )
 from octop.infra.utils.paths import PathLayout
@@ -59,7 +59,7 @@ def read_codex_account(paths: PathLayout) -> str | None:
 
 def read_codex_quota(paths: PathLayout) -> tuple[str, CodexQuota]:
     """Read the stored ChatGPT login's account id and Codex allowance (blocking)."""
-    token = get_valid_access_token(paths)
+    token = get_valid_codex_token(paths)
     cred = load_codex_token(paths)
     if not token or cred is None:
         raise RuntimeError("no usable ChatGPT login is stored")
