@@ -208,3 +208,84 @@ async def test_backfill_queue_runs_one_job_at_a_time_and_dedupes() -> None:
     assert queue.available_slots == 2
     assert queue.contains("thr-1") is False
     await queue.close()
+
+
+def _killed_turn_state() -> list[dict[str, object]]:
+    # u1/a1 were saved; the process was killed during u2's turn; u3 is the automatic resume.
+    return [
+        {"role": "user", "content": "old", "id": "u1"},
+        {"role": "assistant", "content": "old answer", "id": "a1"},
+        {"role": "user", "content": "cut off", "id": "u2"},
+        {
+            "role": "assistant",
+            "content": "",
+            "id": "a2",
+            "tool_calls": [{"id": "c1", "name": "execute", "args": {}}],
+        },
+        {"role": "tool", "content": "done", "tool_call_id": "c1", "id": "t1"},
+        {"role": "user", "content": "resume", "id": "u3"},
+        {"role": "assistant", "content": "finished", "id": "a3"},
+    ]
+
+
+def test_anchored_tracker_saves_the_turn_a_killed_process_left_unsaved() -> None:
+    tracker = TurnHistoryTracker.from_request(
+        {"messages": [{"role": "user", "content": "resume", "id": "u3"}]},
+        anchor_message_id="a1",
+    )
+    tracker.observe({"type": "state_snapshot", "data": {"messages": _killed_turn_state()}})
+    # A node delta that carries a user message must not drop the recovered turn.
+    tracker.observe(
+        {
+            "type": "state_update",
+            "data": {"messages": [{"role": "user", "content": "resume", "id": "u3"}]},
+        }
+    )
+
+    assert [item.message_id for item in tracker.inputs] == ["u2", "a2", "t1", "u3", "a3"]
+
+
+def test_anchor_missing_from_state_keeps_only_latest_user_turn() -> None:
+    tracker = TurnHistoryTracker.from_request(
+        {"messages": [{"role": "user", "content": "resume", "id": "u3"}]},
+        anchor_message_id="summarized-away",
+    )
+    tracker.observe({"type": "state_snapshot", "data": {"messages": _killed_turn_state()}})
+
+    assert [item.message_id for item in tracker.inputs] == ["u3", "a3"]
+
+
+def test_anchor_at_previous_turn_end_matches_normal_turn() -> None:
+    tracker = TurnHistoryTracker.from_request(
+        {"messages": [{"role": "user", "content": "latest", "id": "u2"}]},
+        anchor_message_id="a1",
+    )
+    state = [
+        {"role": "user", "content": "old", "id": "u1"},
+        {"role": "assistant", "content": "old answer", "id": "a1"},
+        {"role": "user", "content": "latest", "id": "u2"},
+        {"role": "assistant", "content": "new answer", "id": "a2"},
+    ]
+    tracker.observe({"type": "state_snapshot", "data": {"messages": state}})
+
+    assert [item.message_id for item in tracker.inputs] == ["u2", "a2"]
+
+
+def test_recovered_turn_text_does_not_hide_this_turns_partial_reply() -> None:
+    tracker = TurnHistoryTracker.from_request(
+        {"messages": [{"role": "user", "content": "again", "id": "u3"}]},
+        anchor_message_id="a1",
+    )
+    tracker.observe({"type": "token", "content": "Let me check"})
+    state = [
+        {"role": "user", "content": "old", "id": "u1"},
+        {"role": "assistant", "content": "old answer", "id": "a1"},
+        {"role": "user", "content": "cut off", "id": "u2"},
+        {"role": "assistant", "content": "Let me check that.", "id": "a2"},
+        {"role": "user", "content": "again", "id": "u3"},
+    ]
+    tracker.observe({"type": "state_snapshot", "data": {"messages": state}})
+
+    texts = [_wire_text(item) for item in tracker.inputs]
+    assert [item.message_id for item in tracker.inputs][:3] == ["u2", "a2", "u3"]
+    assert texts[-1] == "Let me check"
