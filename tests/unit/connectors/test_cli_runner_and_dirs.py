@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,15 @@ def test_scrubbed_environ_drops_one_cli_namespace(monkeypatch: pytest.MonkeyPatc
     env = cli_dirs.scrubbed_environ("DWS_")
     assert "DWS_FUTURE_TOKEN" not in env
     assert "PATH" in env
+
+
+def test_run_cli_error_keeps_stdout_and_exit_code() -> None:
+    script = 'import sys; print(\'{"event": "done"}\'); sys.exit(3)'
+    with pytest.raises(cli_runner.CliError) as ei:
+        cli_runner.run_cli([sys.executable, "-c", script])
+    assert ei.value.returncode == 3
+    assert ei.value.stdout == '{"event": "done"}'
+    assert isinstance(ei.value, ValueError)
 
 
 def test_cleanup_removes_instance_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
