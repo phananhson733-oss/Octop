@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from tests.support.fakes import fake_bin_path
 
 from octop.infra.connectors.gateway import feishu_creds, feishu_user_auth
+from octop.infra.connectors.gateway.cli_runner import CliError
 
 
 def test_start_user_login_parses_device_flow(
@@ -116,6 +118,88 @@ def test_complete_user_login_sets_default_as_user(
     assert out["user_available"] is True
     assert out["search_docs_scope"] is True
     assert any(c[1:4] == ["config", "default-as", "user"] for c in calls)
+
+
+def _completion_fake_run(calls: list[list[str]], login_error: CliError) -> Callable[..., str]:
+    def _fake_run(
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+        cwd: str | None = None,
+        stdin_text: str | None = None,
+    ) -> str:
+        del timeout_s, cwd, stdin_text, env
+        calls.append(list(argv))
+        if argv[1:3] == ["config", "init"]:
+            return "{}"
+        if argv[1:3] == ["auth", "login"] and "--device-code" in argv:
+            raise login_error
+        if argv[1:3] == ["auth", "status"]:
+            return json.dumps(
+                {
+                    "identity": "user",
+                    "identities": {
+                        "bot": {"available": True},
+                        "user": {"available": True, "status": "ready"},
+                    },
+                }
+            )
+        if argv[1:3] in (["auth", "check"], ["config", "default-as"]):
+            return "{}"
+        raise AssertionError(argv)
+
+    return _fake_run
+
+
+def test_complete_user_login_accepts_login_with_missing_scopes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # lark-cli saved the token but exits non-zero because the app lacks two scopes.
+    payload = {
+        "event": "authorization_complete",
+        "user_open_id": "ou_x",
+        "user_name": "王志彪",
+        "missing": ["mail:user_mailbox:readonly", "okr:okr:readonly"],
+        "warning": {"type": "missing_scope", "message": "missing"},
+    }
+    calls: list[list[str]] = []
+    fake = _completion_fake_run(
+        calls, CliError("missing", returncode=3, stdout=json.dumps(payload))
+    )
+    monkeypatch.setattr(feishu_user_auth, "run_cli", fake)
+    monkeypatch.setattr(feishu_creds, "run_cli", fake)
+    monkeypatch.setattr(feishu_creds, "resolve_binary", lambda _n: fake_bin_path("lark-cli"))
+
+    out = feishu_user_auth.complete_user_device_login(
+        config_dir=tmp_path, app_id="cli_x", app_secret="sec", device_code="DEVCODE"
+    )
+    assert out["ok"] is True
+    assert out["default_as"] == "user"
+    assert "2 项" in out["warning"]
+    assert "okr:okr:readonly" in out["warning"]
+    assert any(c[1:4] == ["config", "default-as", "user"] for c in calls)
+
+
+def test_complete_user_login_still_fails_when_login_did_not_complete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[list[str]] = []
+    err = CliError(
+        "authorization failed: access_denied",
+        returncode=3,
+        stdout=json.dumps({"ok": False, "error": {"message": "access_denied"}}),
+    )
+    fake = _completion_fake_run(calls, err)
+    monkeypatch.setattr(feishu_user_auth, "run_cli", fake)
+    monkeypatch.setattr(feishu_creds, "run_cli", fake)
+    monkeypatch.setattr(feishu_creds, "resolve_binary", lambda _n: fake_bin_path("lark-cli"))
+
+    with pytest.raises(ValueError, match="access_denied"):
+        feishu_user_auth.complete_user_device_login(
+            config_dir=tmp_path, app_id="cli_x", app_secret="sec", device_code="DEVCODE"
+        )
+    assert not any(c[1:4] == ["config", "default-as", "user"] for c in calls)
 
 
 def test_ensure_feishu_respects_default_as_user(

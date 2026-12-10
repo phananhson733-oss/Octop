@@ -12,6 +12,15 @@ DEFAULT_TIMEOUT_S = 30.0
 _MAX_ERR_CHARS = 4000
 
 
+class CliError(ValueError):
+    """Non-zero CLI exit; keeps stdout for callers that need the payload."""
+
+    def __init__(self, message: str, *, returncode: int, stdout: str) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stdout = stdout
+
+
 def resolve_binary(name: str) -> str:
     path = shutil.which(name)
     if not path:
@@ -55,7 +64,11 @@ def run_cli(
     if completed.returncode == 0:
         return stdout or "{}"
 
-    raise ValueError(_format_cli_error(completed.returncode, stdout, stderr))
+    raise CliError(
+        _format_cli_error(completed.returncode, stdout, stderr),
+        returncode=completed.returncode,
+        stdout=stdout,
+    )
 
 
 def _format_cli_error(returncode: int, stdout: str, stderr: str) -> str:

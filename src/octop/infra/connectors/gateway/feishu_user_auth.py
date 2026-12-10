@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from octop.infra.connectors.gateway.cli_dirs import resolve_cli_config_key
-from octop.infra.connectors.gateway.cli_runner import run_cli
+from octop.infra.connectors.gateway.cli_runner import CliError, run_cli
 from octop.infra.connectors.gateway.feishu_creds import prepare_feishu_cli_env
 from octop.infra.utils.paths import PathLayout
 
@@ -78,11 +78,19 @@ def complete_user_device_login(
     if not code:
         raise ValueError("device_code is required")
     binary, env = _prepare(config_dir, app_id=app_id, app_secret=app_secret, default_as="bot")
-    run_cli(
-        [binary, "auth", "login", "--device-code", code, "--json"],
-        env=env,
-        timeout_s=120.0,
-    )
+    scope_warning: str | None = None
+    try:
+        run_cli(
+            [binary, "auth", "login", "--device-code", code, "--json"],
+            env=env,
+            timeout_s=120.0,
+        )
+    except CliError as exc:
+        # lark-cli saves the token and still exits non-zero when the app has not
+        # enabled every requested scope; that login is usable.
+        scope_warning = _missing_scope_warning(exc.stdout)
+        if scope_warning is None:
+            raise
     run_cli([binary, "config", "default-as", "user"], env=env, timeout_s=30.0)
     status = read_auth_status(binary=binary, env=env)
     user = (
@@ -95,6 +103,17 @@ def complete_user_device_login(
     if not user_available:
         raise ValueError("用户授权未完成或 token 无效。请重新点击「登录授权」并打开链接完成授权。")
     missing_search = not _auth_has_scope(binary=binary, env=env, scope="search:docs:read")
+    warnings = [
+        w
+        for w in (
+            "已登录，但缺少 search:docs:read。"
+            "请在飞书开放平台为应用开通该权限后，再点一次「登录授权」。"
+            if missing_search
+            else None,
+            scope_warning,
+        )
+        if w
+    ]
     return {
         "ok": True,
         "identity": identity or "user",
@@ -107,13 +126,26 @@ def complete_user_device_login(
         ),
         "search_docs_scope": not missing_search,
         "auth_status": status,
-        "warning": (
-            "已登录，但缺少 search:docs:read。"
-            "请在飞书开放平台为应用开通该权限后，再点一次「登录授权」。"
-            if missing_search
-            else None
-        ),
+        "warning": " ".join(warnings) or None,
     }
+
+
+def _missing_scope_warning(stdout: str) -> str | None:
+    """Warning text when stdout is a completed login that lacks some scopes."""
+    try:
+        payload = _parse_json_object(stdout)
+    except ValueError:
+        return None
+    if payload.get("event") != "authorization_complete" or not payload.get("user_open_id"):
+        return None
+    missing = [str(s) for s in payload.get("missing") or [] if str(s).strip()]
+    if not missing:
+        return "已登录，但 lark-cli 提示有权限未授予；如有功能失败，请在飞书开放平台检查应用权限后再点一次「登录授权」。"
+    shown = "、".join(missing[:5]) + ("等" if len(missing) > 5 else "")
+    return (
+        f"已登录，但飞书应用没有开通 {len(missing)} 项申请的权限（{shown}），"
+        "用到这些能力时会失败；需要时在飞书开放平台开通后再点一次「登录授权」。"
+    )
 
 
 def read_auth_status(*, binary: str, env: dict[str, str]) -> dict[str, Any]:
