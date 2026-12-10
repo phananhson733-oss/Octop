@@ -409,6 +409,10 @@ def _read_installed_version(plugin_dir: Path) -> str | None:
 _RUNTIME_DATA_DIR = ("ui", "data")
 
 
+def _is_kept_runtime_data(name: str) -> bool:
+    return name.startswith(".") and name.endswith(".ui-data")
+
+
 def _read_tree(root: Path) -> list[tuple[str, bytes]]:
     payloads: list[tuple[str, bytes]] = []
     if not root.is_dir():
@@ -598,24 +602,28 @@ class PluginManager:
         for child in list(self._plugins_dir.iterdir()):
             if child.name == ".control-revision" or not child.is_dir():
                 continue
+            if _is_kept_runtime_data(child.name):
+                continue  # a rebuild that stopped half way left it; restored below
             if child.name not in owners:
                 shutil.rmtree(child, ignore_errors=True)
+        runtime_prefix = "/".join(_RUNTIME_DATA_DIR) + "/"
         for owner in owners:
             dest = self._plugins_dir / owner
             runtime_data = dest.joinpath(*_RUNTIME_DATA_DIR)
-            kept: Path | None = None
+            kept = self._plugins_dir / f".{owner}.ui-data"
             if runtime_data.is_dir():
-                kept = self._plugins_dir / f".{owner}.ui-data"
                 shutil.rmtree(kept, ignore_errors=True)
                 runtime_data.rename(kept)
             if dest.exists():
                 shutil.rmtree(dest)
             dest.mkdir(parents=True)
             for relative, content in files.list_files(ControlFileRepo.PLUGIN, owner):
+                if relative.startswith(runtime_prefix):
+                    continue  # runtime data never comes from the store
                 target = dest / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(content)
-            if kept is not None:
+            if kept.is_dir():
                 runtime_data.parent.mkdir(parents=True, exist_ok=True)
                 kept.rename(runtime_data)
         marker.write_text(revision, encoding="utf-8")

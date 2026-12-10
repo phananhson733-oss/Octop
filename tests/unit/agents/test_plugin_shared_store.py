@@ -115,3 +115,41 @@ def test_install_on_one_process_materializes_on_another(tmp_path: Path) -> None:
     copied = (home_b / "plugins" / "echo-tool" / "plugin.yaml").read_text(encoding="utf-8")
     assert "id: echo-tool" in copied
     assert services.settings_repo.get(PLUGINS_REVISION) not in {None, "0"}
+
+
+def test_rebuild_keeps_local_ui_data_and_ignores_stored_copy(tmp_path: Path) -> None:
+    """GGwork: ``ui/data`` is runtime output (the pick board), never plugin code."""
+    services = _services(tmp_path)
+    home_a = tmp_path / "a"
+    home_b = tmp_path / "b"
+    _plugin(home_a / "plugins", "demo", "id: demo\n")
+    data_a = home_a / "plugins" / "demo" / "ui" / "data"
+    data_a.mkdir(parents=True)
+    (data_a / "latest.json").write_text("a", encoding="utf-8")
+    manager_a = PluginManager(plugins_dir=home_a / "plugins", config_path=home_a / "config.json")
+    manager_a.attach_control_plane(services.control_file_repo, services.settings_repo)
+    assert (
+        services.control_file_repo.get(ControlFileRepo.PLUGIN, "demo", "ui/data/latest.json")
+        is None
+    )
+
+    # A copy stored before the filter existed must not clash with the local runtime data.
+    files = services.control_file_repo
+    stored = dict(files.list_files(ControlFileRepo.PLUGIN, "demo"))
+    stored["ui/data/latest.json"] = b"stale"
+    files.replace_tree(ControlFileRepo.PLUGIN, "demo", list(stored.items()))
+    data_b = home_b / "plugins" / "demo" / "ui" / "data"
+    data_b.mkdir(parents=True)
+    (data_b / "latest.json").write_text("b", encoding="utf-8")
+    # A rebuild that stopped after moving the data aside leaves it next to the plugin.
+    leftover = home_b / "plugins" / ".gone.ui-data"
+    leftover.mkdir()
+    services.settings_repo.set(PLUGINS_REVISION, "7")
+
+    manager_b = PluginManager(plugins_dir=home_b / "plugins", config_path=home_b / "config.json")
+    manager_b.attach_control_plane(services.control_file_repo, services.settings_repo)
+
+    assert (data_b / "latest.json").read_text(encoding="utf-8") == "b"
+    assert (home_b / "plugins" / "demo" / "plugin.yaml").read_text(encoding="utf-8") == "id: demo\n"
+    assert leftover.is_dir()
+    assert not (home_b / "plugins" / ".demo.ui-data").exists()
