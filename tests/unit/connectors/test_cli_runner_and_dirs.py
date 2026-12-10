@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,15 @@ def test_format_cli_error_strips_cli_hints() -> None:
     )
     assert "missing scope" in err
     assert "lark-cli" not in err
+
+
+def test_run_cli_error_keeps_stdout_and_exit_code() -> None:
+    script = 'import sys; print(\'{"event": "done"}\'); sys.exit(3)'
+    with pytest.raises(cli_runner.CliError) as ei:
+        cli_runner.run_cli([sys.executable, "-c", script])
+    assert ei.value.returncode == 3
+    assert ei.value.stdout == '{"event": "done"}'
+    assert isinstance(ei.value, ValueError)
 
 
 def test_cleanup_removes_instance_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
