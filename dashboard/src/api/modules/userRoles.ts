@@ -30,6 +30,8 @@ export interface UserRole {
   default_published_experts?: string[];
   /** On an update that added templates: accounts that just got one. */
   default_expert_installed?: number;
+  allowed_backend_types: string[] | null;
+  default_backend_type: string | null;
   created_at: number;
   updated_at: number;
   avatar_url?: string | null;
@@ -141,6 +143,8 @@ export function userRoleDrift(
     token_quota?: number | null;
     max_agents?: number | null;
     monthly_budget_usd?: number | null;
+    allowed_backend_types?: string[] | null;
+    default_backend_type?: string | null;
   },
   roles: UserRole[],
 ): UserRoleDrift | null {
@@ -171,5 +175,13 @@ export function userRoleDrift(
   if ((row.max_agents ?? null) !== (role.max_agents ?? null)) return "changed";
   if ((row.monthly_budget_usd ?? null) !== (role.monthly_budget_usd ?? null))
     return "changed";
+  const types = (values: string[] | null | undefined) =>
+    [...(values ?? [])].slice().sort().join("\0");
+  if (types(row.allowed_backend_types) !== types(role.allowed_backend_types)) {
+    return "changed";
+  }
+  const rowDefault = row.default_backend_type?.trim() || null;
+  const roleDefault = role.default_backend_type?.trim() || null;
+  if (rowDefault !== roleDefault) return "changed";
   return null;
 }

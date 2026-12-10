@@ -113,6 +113,15 @@ describe("<RolesPanel /> expert policies", () => {
     ).toBeInTheDocument();
 
     expect(screen.getByText("客户选剧 (sab-tools)")).toBeInTheDocument();
+    // A save sends policies only when one changed; un-hide the library tab.
+    const libraryTag = chosen
+      .getByText("experts.expertLibrary")
+      .closest(".ant-select-selection-item");
+    const unhide = libraryTag?.querySelector(
+      ".ant-select-selection-item-remove",
+    );
+    expect(unhide).toBeTruthy();
+    await user.click(unhide as HTMLElement);
     await user.click(screen.getByRole("button", { name: "common.save" }));
 
     await waitFor(() =>
@@ -126,7 +135,7 @@ describe("<RolesPanel /> expert policies", () => {
     );
     expect(JSON.parse(patch?.[1].body).policies).toEqual([
       { name: "visible_nav", value: "chat,experts" },
-      { name: "hidden_expert_tabs", value: "library,market" },
+      { name: "hidden_expert_tabs", value: "market" },
       // In the order chosen: the first one is the expert chat opens on.
       { name: "default_published_expert", value: "01TEMPLATE,01SEO" },
       { name: "allowed_plugin_ui", value: '["sab-tools"]' },
@@ -192,6 +201,15 @@ describe("<RolesPanel /> expert policies", () => {
     await user.click(
       within(row as HTMLElement).getByRole("button", { name: "common.edit" }),
     );
+    // A save sends policies only when one changed; drop the plugin page.
+    const field = (await screen.findByText("adminUsers.rolePluginUi")).closest(
+      ".ant-form-item",
+    );
+    const remove = (field as HTMLElement).querySelector(
+      ".ant-select-selection-item-remove",
+    );
+    expect(remove).not.toBeNull();
+    await user.click(remove as HTMLElement);
     await user.click(
       await screen.findByRole("button", { name: "common.save" }),
     );

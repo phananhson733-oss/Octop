@@ -56,10 +56,9 @@ describe("Experts page tabs", () => {
 
     expect(tab("experts.myExperts")).toBeInTheDocument();
     expect(tab("experts.myTeams")).toBeInTheDocument();
-    expect(tab("experts.expertLibrary")).toBeInTheDocument();
     expect(tab("experts.expertMarket")).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "experts.goToLibrary" }),
+      screen.getByRole("button", { name: "experts.goToMarket" }),
     ).toBeInTheDocument();
     expect(
       screen.getByText("experts.emptyGuideStepTemplate"),
@@ -75,10 +74,9 @@ describe("Experts page tabs", () => {
 
     expect(tab("experts.myExperts")).toBeInTheDocument();
     expect(tab("experts.myTeams")).not.toBeInTheDocument();
-    expect(tab("experts.expertLibrary")).not.toBeInTheDocument();
     expect(tab("experts.expertMarket")).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "experts.goToLibrary" }),
+      screen.queryByRole("button", { name: "experts.goToMarket" }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByText("experts.emptyGuideStepTemplate"),
@@ -93,7 +91,19 @@ describe("Experts page tabs", () => {
     });
 
     expect(tab("experts.myTeams")).toBeInTheDocument();
-    expect(tab("experts.expertLibrary")).toBeInTheDocument();
+    expect(tab("experts.expertMarket")).not.toBeInTheDocument();
+  });
+
+  // The built-in library now lives inside the market tab, so a role saved
+  // with the old "library" key still hides it.
+  it("hides the market tab for a role that hid the old library tab", async () => {
+    await renderExperts({
+      role: "01ROLE",
+      permissions: [],
+      hidden_expert_tabs: ["library"],
+    });
+
+    expect(tab("experts.myTeams")).toBeInTheDocument();
     expect(tab("experts.expertMarket")).not.toBeInTheDocument();
   });
 });

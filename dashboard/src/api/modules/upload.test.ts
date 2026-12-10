@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { request, requestUpload, getAuthStorageIdentity } from "../request";
+import { ApiResponseError } from "../responseError";
 import { CHUNKED_UPLOAD_THRESHOLD, uploadFile } from "./upload";
 
 vi.mock("../request", () => ({
@@ -198,7 +199,7 @@ describe("uploadFile", () => {
     );
     vi.mocked(request).mockImplementation(async (path) => {
       if (path === "/agents/ag/upload/chunked/OLD") {
-        throw new Error("Request failed: 404 - UPLOAD_NOT_FOUND");
+        throw new ApiResponseError(404, { code: "UPLOAD_NOT_FOUND" }, null);
       }
       if (path === "/agents/ag/upload/chunked")
         return status("U5", size, size, []);
@@ -220,9 +221,7 @@ describe("uploadFile", () => {
       RESUME_KEY(size),
       JSON.stringify({ id: "U8", at: Date.now() }),
     );
-    vi.mocked(request).mockRejectedValue(
-      new Error("Request failed: 503 Service Unavailable"),
-    );
+    vi.mocked(request).mockRejectedValue(new ApiResponseError(503, null, null));
     await expect(uploadFile("ag", bigFile(size))).rejects.toThrow("503");
     expect(request).toHaveBeenCalledTimes(1);
     expect(JSON.parse(localStorage.getItem(RESUME_KEY(size)) ?? "{}").id).toBe(
@@ -290,7 +289,7 @@ describe("uploadFile", () => {
         return status("U2", size, size, []);
       if (path === "/agents/ag/upload/chunked/U2/complete") {
         completes++;
-        throw new Error("Request failed: 409 - UPLOAD_INCOMPLETE");
+        throw new ApiResponseError(409, { code: "UPLOAD_INCOMPLETE" }, null);
       }
       if (path === "/agents/ag/upload/chunked/U2" && !options) {
         return status("U2", size, size, []);
@@ -316,7 +315,7 @@ describe("uploadFile", () => {
     vi.mocked(request).mockImplementation(async (path) => {
       if (path === "/agents/ag/upload/chunked")
         return status("U10", size, chunk, []);
-      throw new Error("Request failed: 409 - UPLOAD_INCOMPLETE");
+      throw new ApiResponseError(409, { code: "UPLOAD_INCOMPLETE" }, null);
     });
     const seen: number[] = [];
     vi.mocked(requestUpload).mockImplementation(async () => {

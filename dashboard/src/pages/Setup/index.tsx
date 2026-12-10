@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { Segmented, Steps, Typography } from "antd";
 import { Lock, UserCog, Cpu, CheckCircle, Wand2, Database } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import cx from "classnames";
 import { ensureLocaleBundle } from "../../i18n";
 import { storeUiLocale, type UiLocale } from "../../utils/locale";
 
@@ -11,9 +12,11 @@ import { preferencesApi } from "../../api/modules/preferences";
 import BootOfflinePanel from "../../components/BootOfflinePanel";
 import BrandWordmark from "../../components/BrandWordmark";
 import { isNetworkFetchError } from "../../utils/networkError";
+import { isDesktopShell } from "../../utils/desktopBridge";
 import DatabaseStep from "./steps/DatabaseStep";
 import PasswordStep from "./steps/PasswordStep";
 import AdminStep from "./steps/AdminStep";
+import type { AdminCreds } from "./steps/AdminStep";
 import ModelStep from "./steps/ModelStep";
 import FinishStep from "./steps/FinishStep";
 import type { ProviderDraft } from "./wizardClient";
@@ -33,15 +36,15 @@ const { Text } = Typography;
 export default function SetupPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const localAccount =
+    searchParams.get("localAccount") === "1" && isDesktopShell();
   const [checking, setChecking] = useState(true);
   const [offline, setOffline] = useState(false);
   const [statusRetryKey, setStatusRetryKey] = useState(0);
   const [passwordRequired, setPasswordRequired] = useState(true);
   const [current, setCurrentRaw] = useState<number>(STEP_PASSWORD);
-  const [adminCreds, setAdminCreds] = useState<{
-    username: string;
-    password: string;
-  } | null>(null);
+  const [adminCreds, setAdminCreds] = useState<AdminCreds | null>(null);
   const [providerDraft, setProviderDraft] = useState<ProviderDraft | null>(
     null,
   );
@@ -74,13 +77,16 @@ export default function SetupPage() {
       .getAuthStatus()
       .then(async (status) => {
         if (cancelled) return;
-        if (!status.setup_required) {
+        if (!status.setup_required && !localAccount) {
           wizardSession.clearAll();
           navigate("/login", { replace: true });
           return;
         }
 
-        setPasswordRequired(status.wizard_password_required);
+        const passwordGate = localAccount
+          ? false
+          : status.wizard_password_required;
+        setPasswordRequired(passwordGate);
 
         const savedStep = wizardSession.loadStep();
         const draft = wizardSession.loadDraft();
@@ -104,10 +110,7 @@ export default function SetupPage() {
                 } else {
                   goToStep(savedStep);
                 }
-              } else if (
-                savedStep === STEP_PASSWORD &&
-                status.wizard_password_required
-              ) {
+              } else if (savedStep === STEP_PASSWORD && passwordGate) {
                 goToStep(STEP_PASSWORD);
               } else {
                 goToStep(status.database_bound ? STEP_ADMIN : STEP_DATABASE);
@@ -128,7 +131,7 @@ export default function SetupPage() {
         }
 
         // No valid wizard token yet.
-        if (status.wizard_password_required) {
+        if (passwordGate) {
           goToStep(STEP_PASSWORD);
         } else {
           try {
@@ -149,10 +152,15 @@ export default function SetupPage() {
     return () => {
       cancelled = true;
     };
-  }, [navigate, goToStep, ensureWizardToken, statusRetryKey]);
+  }, [navigate, goToStep, ensureWizardToken, statusRetryKey, localAccount]);
 
   const handlePasswordVerified = () => {
     goToStep(STEP_DATABASE);
+  };
+
+  const handleDatabaseAdopted = () => {
+    wizardSession.clearAll();
+    navigate("/login", { replace: true });
   };
 
   const handleDatabaseContinue = async () => {
@@ -248,9 +256,10 @@ export default function SetupPage() {
   return (
     <div className={styles.wizardShell}>
       <div
-        className={`${styles.wizardCard} ${
-          isModelStep ? styles.wizardCardWide : styles.wizardCardNarrow
-        }`}
+        className={cx(
+          styles.wizardCard,
+          isModelStep ? styles.wizardCardWide : styles.wizardCardNarrow,
+        )}
       >
         <div className={styles.wizardHeader}>
           <div className={styles.wizardHeaderTop}>
@@ -283,9 +292,10 @@ export default function SetupPage() {
         </div>
 
         <div
-          className={`${styles.wizardBody} ${
-            isModelStep ? styles.wizardBodyFlush : ""
-          }`}
+          className={cx(
+            styles.wizardBody,
+            isModelStep && styles.wizardBodyFlush,
+          )}
         >
           {current === STEP_PASSWORD && passwordRequired && (
             <PasswordStep onVerified={handlePasswordVerified} />
@@ -293,12 +303,15 @@ export default function SetupPage() {
           {current === STEP_DATABASE && (
             <DatabaseStep
               onContinue={() => void handleDatabaseContinue()}
+              onAdopted={handleDatabaseAdopted}
               onBack={passwordRequired ? handleBackFromDatabase : undefined}
             />
           )}
           {current === STEP_ADMIN && (
             <AdminStep
               createdCreds={adminCreds}
+              passwordRequired={passwordRequired}
+              lockUsername={localAccount}
               onBack={handleBackFromAdmin}
               onCreated={(creds) => {
                 setAdminCreds(creds);

@@ -1,6 +1,6 @@
 import { Suspense, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { Globe, LayoutGrid, TerminalSquare } from "lucide-react";
+import { Globe, LayoutGrid, Server, TerminalSquare } from "lucide-react";
 import PageShell from "../../../layouts/PageShell";
 import PageLoading from "../../../components/PageLoading";
 import { usePathTabs } from "../../../hooks/usePathTabs";
@@ -17,19 +17,27 @@ import {
 } from "../../../plugins/workbenchPages";
 import TerminalPage from "../Terminal";
 import RemoteBrowserPage from "../RemoteBrowser";
+import CloudHostsPage from "../CloudHosts";
 import styles from "./index.module.less";
 
-export type BuiltinWorkbenchTab = (typeof BUILTIN_WORKBENCH_TABS)[number];
+/** Built-in tabs. Cloud hosts stay last, after any plugin pages. */
+const BUILTIN_TABS = [
+  ...BUILTIN_WORKBENCH_TABS,
+  "cloud",
+] as const satisfies readonly string[];
+
+export type BuiltinWorkbenchTab = (typeof BUILTIN_TABS)[number];
 /** A built-in tab, or the slug of a page a plugin registered. */
 export type WorkbenchTab = string;
 
 const TAB_ICONS = {
   browser: Globe,
   terminal: TerminalSquare,
+  cloud: Server,
 } as const;
 
 function isBuiltinTab(tab: string): tab is BuiltinWorkbenchTab {
-  return (BUILTIN_WORKBENCH_TABS as readonly string[]).includes(tab);
+  return (BUILTIN_TABS as readonly string[]).includes(tab);
 }
 
 interface WorkbenchPageProps {
@@ -85,11 +93,15 @@ export default function WorkbenchPage({
     [user],
   );
   const tabs = useMemo(
-    () => [...BUILTIN_WORKBENCH_TABS, ...pluginPages.map((page) => page.slug)],
+    () => [
+      ...BUILTIN_WORKBENCH_TABS,
+      ...pluginPages.map((page) => page.slug),
+      "cloud",
+    ],
     [pluginPages],
   );
   const defaultTab: WorkbenchTab =
-    tabs.find((tab) => isAllowed(tab)) ?? "terminal";
+    tabs.find((tab) => isAllowed(tab)) ?? "browser";
 
   const { activeTab, pathTab, handleTabChange, isMounted } = usePathTabs({
     basePath: "/workbench",
@@ -129,7 +141,7 @@ export default function WorkbenchPage({
           return {
             value,
             label: tabLabel(value),
-            icon: <Icon size={14} strokeWidth={2} />,
+            icon: <Icon size={14} strokeWidth={1.75} />,
           };
         }),
     }),
@@ -188,6 +200,15 @@ export default function WorkbenchPage({
                 isVisible={isVisible && activeTab === page.slug}
               />
             ),
+        )}
+        {isMounted("cloud") && (
+          <div
+            className={styles.panel}
+            style={{ display: activeTab === "cloud" ? "flex" : "none" }}
+            aria-hidden={activeTab !== "cloud"}
+          >
+            <CloudHostsPage isVisible={isVisible && activeTab === "cloud"} />
+          </div>
         )}
       </div>
     </PageShell>

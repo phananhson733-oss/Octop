@@ -9,12 +9,22 @@ from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import Depends, Header, Query, Request
 
+from octop.infra.auth.agent_access import agent_request_allowed
 from octop.infra.auth.sessions import assert_session_active, session_id
+from octop.infra.auth.tokens import (
+    PURPOSE_ACCESS,
+    PURPOSE_AGENT,
+    signed_token_purpose,
+    token_mfa_version,
+    token_password_version,
+    token_purpose,
+)
 from octop.infra.auth.tokens import InvalidToken as InvalidToken
 from octop.infra.auth.tokens import TokenExpired as TokenExpired
 from octop.infra.auth.tokens import decode_token as decode_token
 from octop.infra.auth.tokens import sign_token as sign_token
 from octop.infra.errors import ErrorCode, OctopError
+from octop.infra.extensions import extension_public_paths
 from octop.infra.users.permissions import PERMISSIONS, user_has_permission
 
 if TYPE_CHECKING:
@@ -26,27 +36,42 @@ else:
 
 # Sliding renew: when remaining life is below this fraction of configured TTL,
 # middleware issues a fresh access token via ACCESS_TOKEN_RESPONSE_HEADER.
+# 2/3 means a 24h token renews after about 8h of use, so a workday's last
+# request still covers the next morning. A full day idle still expires.
 ACCESS_TOKEN_RESPONSE_HEADER = "X-Octop-Access-Token"
-_SLIDING_RENEW_REMAINING_FRACTION = 1 / 3
+_SLIDING_RENEW_REMAINING_FRACTION = 2 / 3
 
 
 # Paths that bypass JWT middleware (setup wizard, health, login).
 _JWT_EXEMPT_PREFIXES = (
     "/api/setup/",
-    "/api/health/",
     "/api/i18n/",
     "/api/connectors/oauth/callback",
     "/api/internal/mcp/",
     # Short-lived download links: the unguessable token is the credential.
     "/api/downloads/link/",
-    # Unified entry calls: the HMAC signature checked by the router is the credential.
-    "/api/control/",
+    # Read-only conversation links: the unguessable token is the credential.
+    "/api/shares/",
+    # External IM platform webhooks (verified by channel signature / verify_token).
+    "/api/channels/webhook/",
 )
 _JWT_EXEMPT_EXACT = (
     "/api/health",
+    "/api/health/",
+    "/api/memory-mcp/codex-review",  # Checks live Memory credential and per-token model grant.
+    "/api/memory-mcp/codex-config",  # Authenticated through the live Memory space token.
     "/api/auth/login",
+    # Revoke-only: the signed (possibly expired) token in the body is the credential.
     "/api/auth/session/revoke",
+    # Desktop shells renew an expired session here; the device token is the
+    # credential and the router enforces shell-flag + loopback + digest match.
+    "/api/auth/device/token",
     "/api/auth/captcha",
+    "/api/auth/mfa/verify",
+    "/api/auth/mfa/passkey/options",
+    "/api/auth/passkey/status",
+    "/api/auth/passkey/login/options",
+    "/api/auth/passkey/login/verify",
     "/api/auth/oidc/status",
     "/api/auth/oidc/start",
     "/api/auth/oidc/callback",
@@ -66,7 +91,30 @@ _JWT_EXEMPT_EXACT = (
 
 
 def is_jwt_exempt_path(path: str) -> bool:
-    return path in _JWT_EXEMPT_EXACT or any(path.startswith(p) for p in _JWT_EXEMPT_PREFIXES)
+    if path in _JWT_EXEMPT_EXACT or any(path.startswith(p) for p in _JWT_EXEMPT_PREFIXES):
+        return True
+    ext = extension_public_paths()
+    return path in ext.exact or any(path.startswith(p) for p in ext.prefixes)
+
+
+def enforce_agent_token_boundary(request: Request, server: OctopServer) -> None:
+    """Refuse an ``agent`` token outside its boundary, on every route.
+
+    Runs before the JWT exemptions: sign-in and other public routes ignore the
+    bearer token, so they would otherwise accept a request the agent boundary
+    forbids.
+    """
+    raw = extract_raw_token(
+        authorization=request.headers.get("authorization"),
+        access_token=request.query_params.get("access_token"),
+    )
+    if not raw or server.services is None:
+        return
+    secret = server.services.secret_repo.get("jwt")
+    if secret is None or signed_token_purpose(secret, raw) != PURPOSE_AGENT:
+        return
+    if not agent_request_allowed(request.method, request.scope["path"]):
+        raise OctopError(ErrorCode.FORBIDDEN, "not available to agents")
 
 
 def is_jwt_exempt_request(request: Request) -> bool:
@@ -117,33 +165,106 @@ def _decode(server: OctopServer, token: str) -> dict[str, Any]:
         raise OctopError(ErrorCode.AUTH_FAILED, "invalid token") from exc
 
 
-def resolve_user_from_token(server: OctopServer, token: str) -> User:
+def _verify_token(
+    server: OctopServer,
+    token: str,
+    method: str | None,
+    path: str | None,
+) -> tuple[dict[str, Any], str | None, Any]:
+    """Signature, session revocation, purpose and agent boundary; reads the user row.
+
+    Only touches the database and pure helpers, so async callers run it off-loop.
+    """
     payload = _decode(server, token)
-    return _user_from_payload(server, payload)
+    try:
+        purpose = token_purpose(payload)
+    except InvalidToken as exc:
+        raise OctopError(ErrorCode.AUTH_FAILED, "invalid token") from exc
+    if purpose == PURPOSE_AGENT and (
+        method is None or path is None or not agent_request_allowed(method, path)
+    ):
+        raise OctopError(ErrorCode.FORBIDDEN, "not available to agents")
+    assert server.services is not None
+    row = server.services.user_repo.get(int(payload["sub"]))
+    return payload, purpose, row
 
 
-def _user_from_payload(server: OctopServer, payload: dict[str, Any]) -> User:
+def _user_from_verified(
+    server: OctopServer, payload: dict[str, Any], purpose: str | None, row: Any
+) -> User:
+    # Fail closed: only access tokens are accepted on normal API paths.
+    # Missing purpose ≡ access only while the user's mfa_version is still 0.
     assert server.user_manager is not None
     user = server.user_manager.get_by_id(int(payload["sub"]))
     if user is None:
         raise OctopError(ErrorCode.USER_DISABLED, "user not active")
+    current_version = int(row.mfa_version) if row is not None else 0
+    if purpose is None:
+        if current_version != 0:
+            raise OctopError(ErrorCode.AUTH_FAILED, "invalid token")
+    elif purpose not in (PURPOSE_ACCESS, PURPOSE_AGENT):
+        raise OctopError(ErrorCode.AUTH_FAILED, "invalid token")
+    try:
+        claim_version = token_mfa_version(payload)
+        claim_password_version = token_password_version(payload)
+    except InvalidToken as exc:
+        raise OctopError(ErrorCode.AUTH_FAILED, "invalid token") from exc
+    if claim_version != current_version:
+        raise OctopError(ErrorCode.AUTH_FAILED, "invalid token")
+    current_password_version = int(row.password_version) if row is not None else 0
+    if claim_password_version != current_password_version:
+        raise OctopError(ErrorCode.AUTH_FAILED, "invalid token")
     return user
 
 
-async def resolve_user_from_token_async(server: OctopServer, token: str) -> User:
+def resolve_user_from_token(
+    server: OctopServer,
+    token: str,
+    *,
+    method: str | None = None,
+    path: str | None = None,
+) -> User:
+    """Resolve the user of an access token.
+
+    ``agent`` tokens (minted by the ``octop_api`` tool) are accepted too, but only
+    when the caller passes the request ``method`` and ``path`` and they fall inside
+    :func:`octop.infra.auth.agent_access.agent_request_allowed`.
+    """
+    return _user_from_verified(server, *_verify_token(server, token, method, path))
+
+
+async def resolve_user_from_token_async(
+    server: OctopServer,
+    token: str,
+    *,
+    method: str | None = None,
+    path: str | None = None,
+) -> User:
     # DB verification runs off-loop; the mutable UserManager cache stays on-loop.
-    payload = await asyncio.get_running_loop().run_in_executor(None, _decode, server, token)
-    return _user_from_payload(server, payload)
+    verified = await asyncio.get_running_loop().run_in_executor(
+        None, _verify_token, server, token, method, path
+    )
+    return _user_from_verified(server, *verified)
 
 
 def maybe_sliding_renew_token(server: OctopServer, token: str, user: User) -> str | None:
     """Return a fresh access token when ``token`` is past the sliding renew threshold.
 
-    Threshold is one-third of ``access_token_ttl_seconds`` remaining. Active clients
+    Threshold is two-thirds of ``access_token_ttl_seconds`` remaining. Active clients
     that pick up ``ACCESS_TOKEN_RESPONSE_HEADER`` stay signed in without re-login.
     """
     assert server.services is not None
     payload = _decode(server, token)
+    try:
+        purpose = token_purpose(payload)
+    except InvalidToken as exc:
+        raise OctopError(ErrorCode.AUTH_FAILED, "invalid token") from exc
+    if purpose is not None and purpose != PURPOSE_ACCESS:
+        return None
+    if purpose is None:
+        row = server.services.user_repo.get(user.id)
+        if row is not None and int(row.mfa_version) != 0:
+            return None
     ttl = int(server.services.config.access_token_ttl_seconds)
     remaining = int(payload["exp"]) - int(time.time())
     threshold = max(1, int(ttl * _SLIDING_RENEW_REMAINING_FRACTION))
@@ -152,12 +273,18 @@ def maybe_sliding_renew_token(server: OctopServer, token: str, user: User) -> st
     secret = server.services.secret_repo.get("jwt")
     if secret is None:
         raise OctopError(ErrorCode.INTERNAL_ERROR, "jwt secret missing")
+    row = server.services.user_repo.get(user.id)
+    mfa_version = int(row.mfa_version) if row is not None else 0
+    password_version = int(row.password_version) if row is not None else 0
     return sign_token(
         secret,
         sub=user.id,
         uname=user.username,
         role=user.role,
+        purpose=PURPOSE_ACCESS,
         ttl_seconds=ttl,
+        mfa_version=mfa_version,
+        password_version=password_version,
         session_id=session_id(payload, token),
     )
 
@@ -168,8 +295,8 @@ def authenticate_request(request: Request, server: OctopServer) -> User:
         access_token=request.query_params.get("access_token"),
     )
     if not raw:
-        raise OctopError(ErrorCode.AUTH_FAILED, "missing credentials")
-    return resolve_user_from_token(server, raw)
+        raise OctopError(ErrorCode.MISSING_CREDENTIALS, "missing credentials")
+    return resolve_user_from_token(server, raw, method=request.method, path=request.url.path)
 
 
 async def current_user(
@@ -183,8 +310,10 @@ async def current_user(
         return cast("User", cached)
     raw = extract_raw_token(authorization=authorization, access_token=access_token)
     if not raw:
-        raise OctopError(ErrorCode.AUTH_FAILED, "missing credentials")
-    return await resolve_user_from_token_async(server, raw)
+        raise OctopError(ErrorCode.MISSING_CREDENTIALS, "missing credentials")
+    return await resolve_user_from_token_async(
+        server, raw, method=request.method, path=request.url.path
+    )
 
 
 def require_permission(key: str) -> Callable[..., Awaitable[User]]:
@@ -202,6 +331,24 @@ def require_permission(key: str) -> Callable[..., Awaitable[User]]:
                 ErrorCode.FORBIDDEN,
                 "permission required",
                 details={"permission": key},
+            )
+        return user
+
+    return _dep
+
+
+def require_any_permission(*keys: str) -> Callable[..., Awaitable[User]]:
+    """Dependency factory: require at least one of ``keys``."""
+    for key in keys:
+        if key not in PERMISSIONS:
+            raise RuntimeError(f"unknown permission key: {key}")
+
+    async def _dep(user: User = Depends(current_user)) -> User:
+        if not any(user_has_permission(user, key) for key in keys):
+            raise OctopError(
+                ErrorCode.FORBIDDEN,
+                "permission required",
+                details={"permission": keys[0] if keys else ""},
             )
         return user
 

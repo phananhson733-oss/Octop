@@ -18,6 +18,8 @@ from weakref import WeakValueDictionary
 
 from pydantic import Field
 
+from octop.infra.agents.experts.snapshot_store import materialize_snapshot
+from octop.infra.db.repos.control_files import ControlFileRepo
 from octop.infra.db.repos.user_policies import UserPolicyRow
 from octop.infra.db.repos.user_roles import UserRoleRepo
 from octop.infra.db.services import SharedServices
@@ -104,6 +106,12 @@ def _authority_revision(
     return hashlib.sha256(json.dumps(value).encode()).hexdigest()
 
 
+def _version_of(row: Any, files: list[tuple[str, str]]) -> str:
+    return hashlib.sha256(
+        json.dumps([asdict(row), sorted(files)], sort_keys=True).encode()
+    ).hexdigest()
+
+
 def _snapshot_version(row: Any, directory: Path) -> str:
     if not directory.is_dir() or directory.is_symlink():
         raise OctopError(ErrorCode.NOT_FOUND, "template snapshot unavailable")
@@ -123,7 +131,20 @@ def _snapshot_version(row: Any, directory: Path) -> str:
                         hashlib.file_digest(content, "sha256").hexdigest(),
                     )
                 )
-    return hashlib.sha256(json.dumps([asdict(row), files], sort_keys=True).encode()).hexdigest()
+    return _version_of(row, files)
+
+
+def _published_snapshot_version(services: SharedServices, row: Any) -> str:
+    """Version of the stored snapshot: control-plane files, or the local directory without them."""
+    repo = getattr(services, "control_file_repo", None)
+    if repo is None:
+        return _snapshot_version(row, Path(services.paths.published_experts_dir) / row.id)
+    files = repo.list_files(ControlFileRepo.PUBLISHED_EXPERT, row.id)
+    if not files:
+        raise OctopError(ErrorCode.NOT_FOUND, "template snapshot unavailable")
+    return _version_of(
+        row, [(relative, hashlib.sha256(content).hexdigest()) for relative, content in files]
+    )
 
 
 def _stage(
@@ -132,7 +153,13 @@ def _stage(
     row = services.published_expert_repo.get(template)
     if row is None:
         raise OctopError(ErrorCode.NOT_FOUND, "template no longer published")
-    shutil.copytree(Path(services.paths.published_experts_dir) / row.id, directory, symlinks=True)
+    repo = getattr(services, "control_file_repo", None)
+    if repo is None:
+        shutil.copytree(
+            Path(services.paths.published_experts_dir) / row.id, directory, symlinks=True
+        )
+    elif not materialize_snapshot(repo, row.id, directory):
+        raise OctopError(ErrorCode.NOT_FOUND, "template snapshot unavailable")
     if _snapshot_version(row, directory) != version:
         raise OctopError(
             ErrorCode.EXPERT_ASSIGNMENT_CONFLICT, "template snapshot changed", status=409
@@ -217,9 +244,7 @@ def plan_expert_assignment(
                 conflicts[template] = "name_in_use"
             else:
                 names.add(published.name)
-                versions[template] = _snapshot_version(
-                    published, Path(services.paths.published_experts_dir) / published.id
-                )
+                versions[template] = _published_snapshot_version(services, published)
                 install.append(template)
     limit = max_agents_of(policy_rows.get(POLICY_MAX_AGENTS))
     capacity = len(owned) + len(install)

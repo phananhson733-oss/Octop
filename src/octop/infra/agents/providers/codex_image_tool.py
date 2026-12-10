@@ -32,7 +32,7 @@ from octop.infra.agents.providers.codex_image import (
     fetch_quota,
     generate_image,
 )
-from octop.infra.agents.providers.codex_oauth import get_valid_access_token, load_codex_token
+from octop.infra.agents.providers.codex_oauth import get_valid_codex_token, load_codex_token
 from octop.infra.agents.settings.chatgpt_image import (
     ChatgptImageSettingsStore,
     may_use_chatgpt_image,
@@ -136,7 +136,7 @@ def _host_models(row: Any) -> tuple[str, ...]:
 
 def _load_login(paths: PathLayout, provider_repo: Any) -> _Login | None:
     """Fresh token plus host models; keeps the chat provider row's token current."""
-    token = get_valid_access_token(paths)
+    token = get_valid_codex_token(paths)
     cred = load_codex_token(paths)
     if not token or cred is None:
         return None

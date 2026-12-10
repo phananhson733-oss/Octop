@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ApiResponseError } from "../../../api/responseError";
 import { isServerUnreachable } from "./serverUnreachable";
 
 describe("isServerUnreachable", () => {
@@ -32,5 +33,35 @@ describe("isServerUnreachable", () => {
       ),
     ).toBe(false);
     expect(isServerUnreachable("Request failed: 502")).toBe(false);
+  });
+
+  it("reads the status of an API response error", () => {
+    // A proxy's own error page has a message but no Octop error code.
+    expect(
+      isServerUnreachable(
+        new ApiResponseError(
+          502,
+          { message: "Application failed to respond" },
+          "r1",
+        ),
+      ),
+    ).toBe(true);
+    expect(isServerUnreachable(new ApiResponseError(504, null, null))).toBe(
+      true,
+    );
+    expect(
+      isServerUnreachable(
+        new ApiResponseError(
+          503,
+          { code: "BRIDGE_NOT_CONNECTED", message: "Bridge offline" },
+          null,
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isServerUnreachable(
+        new ApiResponseError(500, { code: "INTERNAL", message: "boom" }, null),
+      ),
+    ).toBe(false);
   });
 });

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { request } from "../request";
+import { ApiResponseError } from "../responseError";
 import { octopThreadsApi } from "./octopThreads";
 
 vi.mock("../request", () => ({
@@ -20,7 +21,7 @@ describe("octopThreadsApi.history", () => {
   it("retries a dropped connection and a gateway 502 before giving up", async () => {
     vi.mocked(request)
       .mockRejectedValueOnce(new TypeError("Failed to fetch"))
-      .mockRejectedValueOnce(new Error("Request failed: 502 Bad Gateway"))
+      .mockRejectedValueOnce(new ApiResponseError(502, null, null))
       .mockResolvedValueOnce(PAGE);
     const pending = octopThreadsApi.history("ag", "thr", { limit: 25 });
     await vi.advanceTimersByTimeAsync(3000);
@@ -30,7 +31,7 @@ describe("octopThreadsApi.history", () => {
 
   it("does not retry a 404", async () => {
     vi.mocked(request).mockRejectedValueOnce(
-      new Error("Request failed: 404 Not Found"),
+      new ApiResponseError(404, null, null),
     );
     await expect(octopThreadsApi.history("ag", "thr")).rejects.toThrow("404");
     expect(request).toHaveBeenCalledTimes(1);

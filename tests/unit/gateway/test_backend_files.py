@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,19 @@ from octop.infra.gateway.media.backend_files import (
     extract_workspace_rel,
     resolve_preview_payload,
 )
+
+
+def test_extract_workspace_rel_rejects_parent_segments() -> None:
+    assert extract_workspace_rel("outbound/../../etc/passwd") is None
+    assert extract_workspace_rel("/tmp/outbound/../../etc/passwd") is None
+
+
+@pytest.mark.asyncio
+async def test_ensure_does_not_import_disallowed_host_file(tmp_path: Path) -> None:
+    workspace = _workspace(str(tmp_path))
+    imported = await ensure_workspace_media_path(workspace, "file:///etc/passwd")
+    assert imported is None
+    assert not (tmp_path / "outbound").exists()
 
 
 def test_extract_workspace_rel_handles_backslashes() -> None:
@@ -104,3 +118,16 @@ async def test_ensure_workspace_media_host_fallback_when_abs_denied() -> None:
         assert rel is not None
         assert rel.startswith("outbound/")
         assert await workspace.adownload_bytes(rel) == b"\x89PNG\r\n"
+
+
+def test_extra_host_file_roots_join_the_temp_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from octop.infra.gateway.media import backend_files
+
+    clips = tmp_path / "short-drama"
+    clips.mkdir()
+    monkeypatch.setenv("OCTOP_EXTRA_HOST_FILE_ROOTS", f"{clips}{os.pathsep}relative/dir")
+    prefixes = backend_files._temp_root_prefixes()
+    assert str(clips.resolve()) + os.sep in prefixes
+    assert not any(p.rstrip(os.sep).endswith("relative" + os.sep + "dir") for p in prefixes)

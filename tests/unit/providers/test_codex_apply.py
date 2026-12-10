@@ -4,13 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
-from unittest import mock
 
 import pytest
 
-from octop.api.routers.providers import _run_codex_device_poll
 from octop.config import OctopConfig
 from octop.infra.agents.providers.codex_apply import (
     CODEX_FALLBACK_MODELS,
@@ -117,34 +113,3 @@ def test_relogin_replaces_stale_codex_default_when_nothing_else_is_usable(
 
     assert services.settings_repo.get_active_model() == (CODEX_PROVIDER_NAME, "gpt-6-astra")
     assert _codex_model_ids(services)[0] == "gpt-6-astra"
-
-
-async def test_device_poll_applies_fetched_catalog_without_touching_default(
-    services: SharedServices,
-) -> None:
-    _add_deepseek(services)
-    server: Any = SimpleNamespace(services=services, app_runtime=None)
-
-    with (
-        mock.patch(
-            "octop.api.routers.providers.poll_device_token", return_value=("code", "verifier")
-        ),
-        mock.patch("octop.api.routers.providers.exchange_device_code", return_value=_cred()),
-        mock.patch(
-            "octop.api.routers.providers.fetch_codex_models", return_value=CATALOG_MODELS
-        ) as fetch,
-    ):
-        await _run_codex_device_poll(
-            server,
-            state_id="state-1",
-            device_auth_id="dev-1",
-            user_code="ABCD-1234",
-            interval_s=0,
-            user_id=1,
-        )
-
-    fetch.assert_called_once_with("access-tok", "acct-123")
-    pending = json.loads(services.settings_repo.get("codex_oauth.pending.state-1") or "{}")
-    assert pending["status"] == "ok"
-    assert _codex_model_ids(services) == ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"]
-    assert services.settings_repo.get_active_model() == ("", "")

@@ -40,6 +40,7 @@ export type Importance = "low" | "medium" | "high";
 export type Confidence = "low" | "medium" | "high";
 
 export interface AtomItem {
+  raw_event_ids?: string[];
   id: string;
   entity_id: string;
   candidate_id: string;
@@ -102,6 +103,24 @@ export interface ListRawEventsBody {
 }
 
 export type ExtractTriggerMode = "idle" | "interval";
+export type MemoryOverrideMode = "inherit" | "custom";
+
+export interface GlobalMemoryDefaults {
+  aux_model: string | null;
+  aux_model_usable?: boolean;
+  extract_keep_rules: string;
+  extract_skip_rules: string;
+  supported_call_options?: string[];
+  affected_agent_count?: number;
+}
+
+export interface EffectiveMemoryExtractConfig {
+  aux_model: string | null;
+  aux_model_configured?: string | null;
+  aux_model_usable?: boolean;
+  extract_keep_rules: string;
+  extract_skip_rules: string;
+}
 
 export interface ExtractConfig {
   /** Missing on older Octop API processes; absence keeps the historical enabled default. */
@@ -110,11 +129,21 @@ export interface ExtractConfig {
   extract_trigger_mode: ExtractTriggerMode;
   extract_idle_seconds: number;
   extract_interval_seconds: number;
+  /** Whether extraction model inherits global defaults or uses an expert override. */
+  aux_model_mode?: MemoryOverrideMode;
   /**
    * "provider/model" ref used for extraction / promotion. null/absent = AUTO
    * (follow the chat model); send "" to reset back to AUTO.
    */
   aux_model?: string | null;
+  /** Whether memory keep/skip rules inherit global defaults or use an expert override. */
+  extract_rules_mode?: MemoryOverrideMode;
+  extract_keep_rules?: string;
+  extract_skip_rules?: string;
+  /** Read-only global default summary for display in the expert settings UI. */
+  global_defaults?: GlobalMemoryDefaults;
+  /** Read-only effective values resolved from expert override + global defaults. */
+  effective?: EffectiveMemoryExtractConfig;
   /**
    * Read timeout (seconds) for light memory calls (extraction). null/absent =
    * harness default (120s); send 0 to reset back to the default.
@@ -235,6 +264,7 @@ export type CandidateStatus =
   | "rejected";
 
 export interface CandidateItem {
+  payload?: { evidence_quotes?: Record<string, string> };
   id: string;
   raw_event_ids: string[];
   candidate_type: AtomKind;
@@ -256,6 +286,24 @@ export interface CandidateItem {
   decided_by?: string | null;
   session_id?: string | null;
 }
+
+export type AtlasAtomIndex = Pick<
+  AtomItem,
+  "id" | "importance" | "confidence" | "entity_id" | "candidate_id" | "kind"
+>;
+export type AtlasDraftIndex = Pick<
+  CandidateItem,
+  | "id"
+  | "importance"
+  | "confidence"
+  | "target_entity_id"
+  | "candidate_type"
+  | "status"
+  | "subject_name"
+  | "subject_entity_type"
+>;
+type AtlasIndexPage<T> = { items: T[]; total: number; has_more: boolean };
+type AtlasIndexQuery = { offset: number; limit: number; query?: string };
 
 export interface ListCandidatesResponse {
   items: CandidateItem[];
@@ -300,6 +348,13 @@ export interface LastExtractRun {
   failure_reason?: string | null;
 }
 
+export interface CodexReviewRun {
+  timestamp: string;
+  status: "captured" | "finished_without_proposal" | "proposed";
+  model?: string | null;
+  proposals: number;
+}
+
 export interface StatsCounts {
   raw_events: number;
   atoms: number;
@@ -311,6 +366,7 @@ export interface StatsCounts {
   entities_delta_7d: number;
   episodes_delta_7d: number;
   last_extract_run?: LastExtractRun | null;
+  last_codex_review?: CodexReviewRun | null;
 }
 
 export interface StatsAtomKindsResponse {
@@ -456,6 +512,12 @@ export interface MemoryStorageInspection {
   wal_size: number | null;
   reclaimable_bytes: number | null;
   auto_vacuum_enabled: boolean | null;
+  checkpoint_retention_enabled?: boolean | null;
+  checkpoint_keep_last?: number | null;
+  checkpoint_keep_days?: number | null;
+  checkpoint_backup_before_prune?: "first" | "always" | "off" | null;
+  checkpoint_backup_keep_days?: number | null;
+  checkpoint_vacuum_recommended?: boolean | null;
   tables: {
     table: string;
     exists: boolean;
@@ -588,6 +650,16 @@ export const memoryDashboardApi = {
     ),
 
   // listings
+  atlasAtoms: (aid: string, body: AtlasIndexQuery) =>
+    post<AtlasIndexPage<AtlasAtomIndex>>(
+      `${base(aid)}/atlas/atoms/index`,
+      body,
+    ),
+  atlasDrafts: (aid: string, body: AtlasIndexQuery) =>
+    post<AtlasIndexPage<AtlasDraftIndex>>(
+      `${base(aid)}/atlas/candidates/index`,
+      body,
+    ),
   listAtoms: (aid: string, body?: ListAtomsBody) =>
     post<ListAtomsResponse>(`${base(aid)}/atoms/list`, body),
 
@@ -607,8 +679,10 @@ export const memoryDashboardApi = {
     post<ListRawEventsResponse>(`${base(aid)}/raw_events/list`, body),
 
   // single fetches
-  getAtom: (aid: string, atomId: string) =>
-    request<AtomItem>(`${base(aid)}/atoms/${encodeURIComponent(atomId)}`),
+  getAtom: (aid: string, atomId: string, signal?: AbortSignal) =>
+    request<AtomItem>(`${base(aid)}/atoms/${encodeURIComponent(atomId)}`, {
+      signal,
+    }),
 
   getEntity: (aid: string, entityId: string) =>
     request<EntityDetail>(
@@ -623,9 +697,10 @@ export const memoryDashboardApi = {
   getRawEvent: (aid: string, eventId: string) =>
     request<unknown>(`${base(aid)}/raw_events/${encodeURIComponent(eventId)}`),
 
-  getCandidate: (aid: string, candidateId: string) =>
-    request<unknown>(
+  getCandidate: (aid: string, candidateId: string, signal?: AbortSignal) =>
+    request<CandidateItem>(
       `${base(aid)}/candidates/${encodeURIComponent(candidateId)}`,
+      { signal },
     ),
 
   // stats / overview
@@ -730,6 +805,23 @@ export const memoryDashboardApi = {
 
   putExtractConfig: (aid: string, body: Partial<ExtractConfig>) =>
     request<ExtractConfig>(`${base(aid)}/extract-config`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
+  // global default memory settings (Admin → Memory)
+  getGlobalMemoryDefaults: () =>
+    request<GlobalMemoryDefaults>("/settings/memory-defaults"),
+
+  putGlobalMemoryDefaults: (
+    body: Partial<
+      Pick<
+        GlobalMemoryDefaults,
+        "aux_model" | "extract_keep_rules" | "extract_skip_rules"
+      >
+    >,
+  ) =>
+    request<GlobalMemoryDefaults>("/settings/memory-defaults", {
       method: "PUT",
       body: JSON.stringify(body),
     }),

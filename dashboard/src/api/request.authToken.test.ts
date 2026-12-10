@@ -264,16 +264,24 @@ it.each([
   sessionStorage.clear();
   const api = await import("./request");
   api.setAuthToken("customer-token");
-  const response = new Response("private error", { status: 500 });
-  vi.spyOn(response, "text").mockImplementation(async () => {
+  // The account changes while the error body is still being read. With a
+  // zero high-water mark the stream pulls only when the error body is read,
+  // after the response itself passed the identity check.
+  const pull = vi.fn((controller: ReadableStreamDefaultController) => {
     api.setAuthToken("internal-token");
-    return "old-private-error";
+    controller.enqueue(
+      new TextEncoder().encode('{"detail":"old-private-error"}'),
+    );
+    controller.close();
   });
+  const body = new ReadableStream<Uint8Array>({ pull }, { highWaterMark: 0 });
+  const response = new Response(body, { status: 500 });
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
   try {
     await expect(api[method]("/resource")).rejects.toMatchObject({
       name: "AbortError",
     });
+    expect(pull).toHaveBeenCalled();
     expect(api.getAuthToken()).toBe("internal-token");
   } finally {
     vi.unstubAllGlobals();

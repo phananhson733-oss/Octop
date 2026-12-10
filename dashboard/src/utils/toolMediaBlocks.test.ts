@@ -6,6 +6,7 @@ import {
   collectToolMediaFromToolData,
   extractOffloadedImagePath,
   isHostAbsoluteMediaPath,
+  isMediaPushTool,
   needsAuthBlobFetch,
   parseStructuredToolOutput,
   parseToolExecutionFeedback,
@@ -133,6 +134,37 @@ describe("parseStructuredToolOutput", () => {
     expect(parsed.images[0].url).toContain("generated%2Fimages%2Fa.png");
   });
 
+  it("renders 3D generation envelopes as preview images and downloadable model files", () => {
+    const parsed = parseStructuredToolOutput(
+      JSON.stringify({
+        type: "3d_gen_tool_result",
+        previews: [
+          {
+            path: "generated/3d/preview.png",
+            mediaType: "image/png",
+          },
+        ],
+        models: [
+          {
+            path: "generated/3d/mesh.glb",
+            mediaType: "model/gltf-binary",
+          },
+        ],
+      }),
+      "agent-1",
+    );
+
+    expect(parsed.images).toHaveLength(1);
+    expect(parsed.images[0].url).toContain("/api/agents/agent-1/media/preview");
+    expect(parsed.images[0].url).toContain("generated%2F3d%2Fpreview.png");
+    expect(parsed.files).toHaveLength(1);
+    expect(parsed.files[0].url).toContain(
+      "/api/agents/agent-1/workspace/download",
+    );
+    expect(parsed.files[0].url).toContain("generated%2F3d%2Fmesh.glb");
+    expect(parsed.files[0].filename).toBe("mesh.glb");
+  });
+
   it("keeps actionable feedback when a generation envelope has no media", () => {
     const output = JSON.stringify({
       schema_version: 1,
@@ -206,15 +238,74 @@ describe("agentAttachmentAccessUrl", () => {
 });
 
 describe("collectToolMediaFromToolData", () => {
+  it("matches backend delivery tool allowlist", () => {
+    expect(isMediaPushTool("send_file_to_user")).toBe(true);
+    expect(isMediaPushTool("namespace/desktop_screenshot")).toBe(true);
+    expect(isMediaPushTool("generate_image")).toBe(true);
+    expect(isMediaPushTool("ls")).toBe(false);
+    expect(isMediaPushTool("read_file")).toBe(false);
+    expect(isMediaPushTool("browser_use")).toBe(false);
+  });
+
+  it("ignores plain-text and argument image paths for non-delivery tools", () => {
+    const lsMedia = collectToolMediaFromToolData(
+      {
+        name: "ls",
+        arguments: JSON.stringify({ path: "inbound" }),
+        output: "/Users/alice/.octop/agents/A1/inbound/1795000000_old.png",
+      },
+      "A1",
+    );
+    expect(lsMedia.images).toEqual([]);
+
+    const readMedia = collectToolMediaFromToolData(
+      {
+        name: "read_file",
+        arguments: JSON.stringify({ file_path: "inbound/1795000000_old.png" }),
+        output: "Read image metadata",
+      },
+      "A1",
+    );
+    expect(readMedia.images).toEqual([]);
+  });
+
+  it("keeps plain-text and argument inference for delivery tools", () => {
+    const shotMedia = collectToolMediaFromToolData(
+      {
+        name: "desktop_screenshot",
+        output:
+          "Screenshot saved to /Users/alice/.octop/agents/A1/outbound/screen.png",
+      },
+      "A1",
+    );
+    expect(shotMedia.images).toHaveLength(1);
+    expect(shotMedia.images[0].filename).toBe("screen.png");
+
+    const sendMedia = collectToolMediaFromToolData(
+      {
+        name: "send_file_to_user",
+        arguments: JSON.stringify({ file_path: "outbound/chart.png" }),
+        output: "Sent file",
+      },
+      "A1",
+    );
+    expect(sendMedia.images).toHaveLength(1);
+    expect(sendMedia.images[0].filename).toBe("chart.png");
+  });
+});
+
+describe("collectToolMediaFromToolData offloaded images", () => {
+  // read_file no longer surfaces media (delivery tools only), so the offload
+  // marker is exercised through send_file_to_user.
   const args = JSON.stringify({
     file_path: "/data/.octop/agents/125VCW/temp/hook-inspection/hook.jpg",
   });
 
-  it("shows the media-cache copy of an offloaded read_file image, not the deleted original", () => {
+  it("shows the media-cache copy of an offloaded image, not the deleted original", () => {
     const output =
       "[image offloaded: sha=7b41043857b9 path=/data/.octop/agents/125VCW/.media-cache/7b41043857b9ed5e.jpg size=152923B mime=image/jpeg; use read_file to retrieve bytes]";
     const { images } = collectToolMediaFromToolData(
-      { name: "read_file", arguments: args, output },
+      { name: "send_file_to_user", arguments: args, output },
       "125VCW",
     );
     expect(images).toHaveLength(1);
@@ -234,7 +325,7 @@ describe("collectToolMediaFromToolData", () => {
 
   it("still uses the call's path when there is no offload marker", () => {
     const { images } = collectToolMediaFromToolData(
-      { name: "read_file", arguments: args, output: "" },
+      { name: "send_file_to_user", arguments: args, output: "" },
       "125VCW",
     );
     expect(images).toHaveLength(1);

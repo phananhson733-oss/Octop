@@ -43,7 +43,8 @@ vi.mock("../../../layouts/PageShell", () => ({
 }));
 
 function Where() {
-  return <output>{useLocation().pathname}</output>;
+  // PageLoading is a role="status" too, so the URL readout has its own id.
+  return <output data-testid="location">{useLocation().pathname}</output>;
 }
 
 function renderAt(path: string, user: Partial<OctopUser>) {
@@ -94,7 +95,7 @@ describe("Workbench with plugin pages", () => {
     renderAt("/workbench", member);
 
     expect(await screen.findByText("pick board")).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(screen.getByTestId("location")).toHaveTextContent(
       "/workbench/pick.board",
     );
     expect(screen.getByRole("heading")).toHaveTextContent(
@@ -124,9 +125,10 @@ describe("Workbench with plugin pages", () => {
   it("waits on a plugin page URL instead of redirecting before plugin UIs load", async () => {
     renderAt("/workbench/pick.board", admin);
 
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(screen.getByTestId("location")).toHaveTextContent(
       "/workbench/pick.board",
     );
+    expect(screen.getByText("common.loading")).toBeInTheDocument();
     expect(screen.queryByText("browser panel")).not.toBeInTheDocument();
 
     act(() => {
@@ -135,7 +137,7 @@ describe("Workbench with plugin pages", () => {
     });
 
     expect(await screen.findByText("pick board")).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(screen.getByTestId("location")).toHaveTextContent(
       "/workbench/pick.board",
     );
     expect(screen.getByRole("navigation")).toHaveTextContent(
@@ -151,7 +153,7 @@ describe("Workbench with plugin pages", () => {
     });
 
     await waitFor(() =>
-      expect(screen.getByRole("status")).toHaveTextContent(
+      expect(screen.getByTestId("location")).toHaveTextContent(
         "/workbench/browser",
       ),
     );
