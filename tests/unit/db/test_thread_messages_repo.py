@@ -106,3 +106,20 @@ def test_migration_summary_and_candidates_are_scoped(tmp_path: Path) -> None:
         ("old-2", "failed"),
         ("old-1", "pending"),
     ]
+
+
+def test_last_message_id_skips_rows_without_one(tmp_path: Path) -> None:
+    _db, threads, messages = _repos(tmp_path)
+    threads.insert(
+        thread_id="thr",
+        agent_id="agt",
+        user_id=1,
+        channel_type="dashboard",
+        session_key="sk",
+        last_active=0,
+    )
+    assert messages.last_message_id("thr") is None
+
+    messages.append_if_ready("thr", [_message("m1", "one"), _message(None, "streamed")])
+
+    assert messages.last_message_id("thr") == "m1"

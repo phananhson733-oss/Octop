@@ -29,6 +29,12 @@ def _role(message: Any) -> str:
     return str(getattr(message, "type", None) or getattr(message, "role", "")).lower()
 
 
+def _message_id(message: Any) -> str:
+    if isinstance(message, dict):
+        return str(message.get("id") or "")
+    return str(getattr(message, "id", None) or "")
+
+
 def _chunk_messages(chunk: dict[str, Any]) -> list[Any]:
     data = chunk.get("data")
     if isinstance(data, dict) and isinstance(data.get("messages"), list):
@@ -153,9 +159,16 @@ def _wire_text(item: ThreadMessageInput) -> str:
 
 @dataclass
 class TurnHistoryTracker:
-    """Keep only the current user turn from replay-prone state chunks."""
+    """Keep only the current user turn from replay-prone state chunks.
+
+    ``anchor_message_id`` is the newest message already in ``thread_messages``. When a state chunk
+    contains it, everything after it is this turn's, including the messages of an earlier turn
+    that a killed process never got to save (rows are written when a turn ends).
+    """
 
     seed_messages: list[Any] = field(default_factory=list)
+    anchor_message_id: str | None = None
+    _anchored: bool = field(default=False, init=False)
     _state_messages: list[Any] = field(default_factory=list, init=False)
     _stream_text: str = field(default="", init=False)
     _reasoning_text: str = field(default="", init=False)
@@ -163,15 +176,33 @@ class TurnHistoryTracker:
     _error_code: str | None = field(default=None, init=False)
 
     @classmethod
-    def from_request(cls, request: dict[str, Any]) -> TurnHistoryTracker:
+    def from_request(
+        cls, request: dict[str, Any], *, anchor_message_id: str | None = None
+    ) -> TurnHistoryTracker:
         raw = request.get("messages")
-        return cls(seed_messages=list(raw) if isinstance(raw, list) else [])
+        return cls(
+            seed_messages=list(raw) if isinstance(raw, list) else [],
+            anchor_message_id=anchor_message_id,
+        )
 
     def observe(self, chunk: dict[str, Any]) -> None:
         kind = chunk.get("type")
         if kind in ("state_snapshot", "state_update"):
             messages = _chunk_messages(chunk)
             if not messages:
+                return
+            anchor = self.anchor_message_id
+            at = next(
+                (i for i, msg in enumerate(messages) if anchor and _message_id(msg) == anchor),
+                -1,
+            )
+            if at >= 0:
+                self._anchored = True
+                self._state_messages = messages[at + 1 :]
+                return
+            if self._anchored and kind == "state_update":
+                # A node's delta; the next snapshot re-slices from the anchor.
+                self._state_messages.extend(messages)
                 return
             last_user = max(
                 (index for index, msg in enumerate(messages) if _role(msg) in _USER_ROLES),
@@ -216,7 +247,12 @@ class TurnHistoryTracker:
         if not self._stream_text:
             return False
         # A turn with tool calls streams the text of each of its assistant messages back to back.
-        said = "".join(_wire_text(item) for item in items if item.role in _ASSISTANT_ROLES)
+        # Only this turn's replies count: an anchored tracker also carries an earlier, recovered
+        # turn whose text must not hide what this turn streamed.
+        start = max(
+            (index for index, item in enumerate(items) if item.role in _USER_ROLES), default=0
+        )
+        said = "".join(_wire_text(item) for item in items[start:] if item.role in _ASSISTANT_ROLES)
         return self._stream_text in said
 
     @property

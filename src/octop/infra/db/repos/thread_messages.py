@@ -67,6 +67,16 @@ class ThreadMessageRepo:
             ).fetchone()
         return int(row[0])
 
+    def last_message_id(self, thread_id: str) -> str | None:
+        """``message_id`` of the newest projected row that has one."""
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT message_id FROM thread_messages "
+                "WHERE thread_id=? AND message_id IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+        return str(row[0]) if row and row[0] else None
+
     def range_rows(self, thread_id: str, start: int, end: int) -> list[ThreadMessageRow]:
         """Read an immutable legacy interval without triggering projection backfill."""
         with self._db.connect() as conn:

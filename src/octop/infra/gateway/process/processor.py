@@ -202,7 +202,7 @@ class GlobalProcessor:
 
         archive = self._history_archive
         if archive is None:
-            return TurnHistoryTracker.from_request(request)
+            return await self._plain_history_tracker(thread_id, request)
         anchor = None
         segments = await asyncio.to_thread(archive.store.segments, thread_id)
         if archive.enabled and not segments and not resume:
@@ -240,6 +240,25 @@ class GlobalProcessor:
             except Exception:
                 logger.exception("failed to finalize history initialization thread=%s", thread_id)
             raise
+
+    async def _plain_history_tracker(
+        self, thread_id: str, request: dict[str, Any]
+    ) -> TurnHistoryTracker:
+        """Tracker for ``thread_messages``, anchored at the newest row already saved.
+
+        Rows are written when a turn ends, so a turn cut off by a killed process (OOM, a container
+        stop that runs out of time) leaves none. The anchor lets the next turn on the thread,
+        such as the automatic resume, save that turn's messages too.
+        """
+        anchor: str | None = None
+        if self._thread_message_repo is not None:
+            try:
+                anchor = await asyncio.to_thread(
+                    self._thread_message_repo.last_message_id, thread_id
+                )
+            except Exception:
+                logger.warning("history anchor lookup failed thread=%s", thread_id, exc_info=True)
+        return TurnHistoryTracker.from_request(request, anchor_message_id=anchor)
 
     async def _finish_history(self, tracker: TurnHistoryTracker, *, completed: bool) -> None:
         from octop.infra.history.recorder import RecordingTracker  # noqa: PLC0415
