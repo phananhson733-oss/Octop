@@ -15,7 +15,9 @@ Restarting the web process kills the agent turns it is running; before this, the
   resume. Rows are claimed with a conditional DELETE, so each one is resumed at most once.
 * Resuming sends the thread one more turn as the thread's owner, with the same turn settings
   (MCP servers, skills, model, ...), and a text that says it was sent by the system after a
-  restart. The new turn is marked as an automatic resume, so if that one is cut off too it is not
+  restart. The text also quotes what the user wrote to start the cut-off turn: when that was the
+  thread's first turn, the checkpointer may have saved none of it (``durability="exit"`` writes
+  only when a turn ends), and the agent would not know what it was asked to do. The new turn is marked as an automatic resume, so if that one is cut off too it is not
   resumed again; the next turn the user starts clears the mark.
 
 A thread the user has already written to after the restart is left alone: the user's own turn
@@ -47,7 +49,7 @@ from octop.infra.db.repos.web_turn_markers import WebTurnMarker, WebTurnMarkerRe
 from octop.infra.gateway.process.message_keys import INBOUND_ATTACHMENTS_KEY
 from octop.infra.gateway.threads import ThreadRegistry
 from octop.infra.gateway.ws import WS_CHANNEL_ID
-from octop.infra.utils.locale import resolve_user_locale
+from octop.infra.utils.locale import Locale, resolve_user_locale
 
 if TYPE_CHECKING:
     from octop.infra.gateway.gateway import Gateway
@@ -58,6 +60,9 @@ logger = logging.getLogger(__name__)
 AUTO_RESUME_META_KEY = "octop_auto_resume"
 # On that turn: user turns the thread had started in this process when the resume was decided.
 AUTO_RESUME_USER_TURNS_KEY = "octop_auto_resume_user_turns"
+# Marker metadata only: the text the user sent to start the turn, quoted when resuming it.
+RESUME_REQUEST_KEY = "octop_resume_request"
+RESUME_REQUEST_MAX_CHARS = 4000
 # Per-connection, per-message or per-user keys that must not be replayed into the resumed turn
 # (``user_is_admin`` is recomputed from the user's current role).
 _DROP_META_KEYS = frozenset(
@@ -66,6 +71,7 @@ _DROP_META_KEYS = frozenset(
         INBOUND_ATTACHMENTS_KEY,
         AUTO_RESUME_META_KEY,
         AUTO_RESUME_USER_TURNS_KEY,
+        RESUME_REQUEST_KEY,
         "user_is_admin",
     }
 )
@@ -101,6 +107,14 @@ def plan_resumes(
 def saved_turn_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
     """Turn settings worth replaying: everything but connection ids, attachments and our flag."""
     return {k: v for k, v in (metadata or {}).items() if k not in _DROP_META_KEYS}
+
+
+def turn_request_text(message: InboundMessage) -> str:
+    """What the user typed to start this turn, cut to ``RESUME_REQUEST_MAX_CHARS``."""
+    text = message.text.strip()
+    if len(text) > RESUME_REQUEST_MAX_CHARS:
+        text = text[:RESUME_REQUEST_MAX_CHARS] + "…"
+    return text
 
 
 class WebTurnTracker:
@@ -150,6 +164,10 @@ class WebTurnTracker:
         except (TypeError, ValueError):
             return None
         now = int(self._clock())
+        saved = saved_turn_metadata(meta)
+        request = "" if auto else turn_request_text(message)
+        if request:
+            saved[RESUME_REQUEST_KEY] = request
         marker = WebTurnMarker(
             thread_id=thread_id,
             turn_id=uuid.uuid4().hex,
@@ -159,7 +177,7 @@ class WebTurnTracker:
             started_at=now,
             seen_at=now,
             auto_resumed=auto,
-            metadata=saved_turn_metadata(meta),
+            metadata=saved,
         )
         try:
             await asyncio.to_thread(self._repo.upsert, marker)
@@ -311,6 +329,7 @@ class WebTurnResume:
             return "already_claimed"
 
         meta = dict(marker.metadata)
+        request = meta.pop(RESUME_REQUEST_KEY, None)
         mcp_servers = meta.get("mcp_servers")
         if isinstance(mcp_servers, list) and mcp_servers:
             failed = await self._agent_manager.prepare_chat_mcp(
@@ -347,19 +366,28 @@ class WebTurnResume:
             tenant_id=marker.agent_id,
             channel_subject=ChannelSubject(subject_id=str(marker.user_id)),
             channel_session_id=session_key,
-            content=[TextContent(text=tr("threads.auto_resume_prompt", locale))],
+            content=[TextContent(text=_resume_prompt(locale, request))],
             metadata=meta,
         )
         channel_manager.enqueue(WS_CHANNEL_ID, inbound)
         return "resumed"
 
 
+def _resume_prompt(locale: Locale, request: object) -> str:
+    prompt = tr("threads.auto_resume_prompt", locale)
+    if isinstance(request, str) and request.strip():
+        prompt += "\n\n" + tr("threads.auto_resume_request", locale, request=request.strip())
+    return prompt
+
+
 __all__ = [
     "AUTO_RESUME_META_KEY",
     "AUTO_RESUME_USER_TURNS_KEY",
+    "RESUME_REQUEST_KEY",
     "ResumeDecision",
     "WebTurnResume",
     "WebTurnTracker",
     "plan_resumes",
     "saved_turn_metadata",
+    "turn_request_text",
 ]

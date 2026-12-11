@@ -917,7 +917,8 @@
     "gc_deleted": "Deleted {count} orphan threads, {bytes} bytes.",
     "fork_title_suffix": " (fork)",
     "fork_default_title": "Forked chat",
-    "auto_resume_prompt": "[Automatic resume] The server restarted and cut off your previous reply before it finished. This message was sent automatically by the system; the user did not type it. Please finish the task you were working on: first check where the last step stopped, and do not redo steps that already completed."
+    "auto_resume_prompt": "[Automatic resume] The server restarted and cut off your previous reply before it finished. This message was sent automatically by the system; the user did not type it. Please finish the task you were working on: first check where the last step stopped, and do not redo steps that already completed.",
+    "auto_resume_request": "Here is what the user wrote to start the turn that was cut off. If your conversation history already has it, go by the history; if it does not, finish the task this message asks for and do not guess from other conversations:\n\n{request}"
   },
   "cron": {
     "missing_target_session": "The conversation for this scheduled task is no longer available. Choose a delivery target in the task settings.",

@@ -26,6 +26,8 @@ from octop.infra.gateway.threads import ThreadRegistry
 from octop.infra.gateway.turn_resume import (
     AUTO_RESUME_META_KEY,
     AUTO_RESUME_USER_TURNS_KEY,
+    RESUME_REQUEST_KEY,
+    RESUME_REQUEST_MAX_CHARS,
     WebTurnResume,
     WebTurnTracker,
     plan_resumes,
@@ -218,7 +220,12 @@ async def test_running_turn_has_a_row_and_normal_end_clears_it(repo: WebTurnMark
     [row] = repo.list_other_boots("next-boot")
     assert (row.thread_id, row.agent_id, row.user_id, row.boot_id) == ("t1", "a1", 1, "boot-1")
     assert row.auto_resumed is False
-    assert row.metadata == {"session_key": "sk", "thread_id": "t1", "mcp_servers": ["feishu"]}
+    assert row.metadata == {
+        "session_key": "sk",
+        "thread_id": "t1",
+        "mcp_servers": ["feishu"],
+        RESUME_REQUEST_KEY: "clip it",
+    }
     assert tracker.live_thread_ids() == ["t1"]
     processor.gate.set()
     await task
@@ -275,8 +282,29 @@ async def test_resumed_turn_is_recorded_as_automatic(repo: WebTurnMarkerRepo) ->
     [row] = repo.list_other_boots("next-boot")
     assert row.auto_resumed is True
     assert AUTO_RESUME_META_KEY not in row.metadata
+    assert RESUME_REQUEST_KEY not in row.metadata
     processor.gate.set()
     await task
+
+
+@pytest.mark.asyncio
+async def test_row_keeps_long_request_cut_and_skips_attachment_only_turn(
+    repo: WebTurnMarkerRepo,
+) -> None:
+    processor = _GatedProcessor()
+    channel, _ = _channel(repo, processor)
+    long = _inbound("t1")
+    long.content = [TextContent(text="  " + "x" * (RESUME_REQUEST_MAX_CHARS + 10) + "  ")]
+    empty = _inbound("t2")
+    empty.content = []
+    tasks = [asyncio.create_task(channel.handle_inbound(m)) for m in (long, empty)]
+    while len(repo.list_other_boots("next-boot")) < 2:
+        await asyncio.sleep(0)
+    rows = {r.thread_id: r for r in repo.list_other_boots("next-boot")}
+    assert rows["t1"].metadata[RESUME_REQUEST_KEY] == "x" * RESUME_REQUEST_MAX_CHARS + "…"
+    assert RESUME_REQUEST_KEY not in rows["t2"].metadata
+    processor.gate.set()
+    await asyncio.gather(*tasks)
 
 
 @pytest.mark.asyncio
@@ -407,6 +435,25 @@ async def test_resume_sends_one_system_labelled_turn_as_owner(db: SqlitePool) ->
     # Claimed: a second pass (or a second process) finds nothing.
     assert await w.resume().resume_interrupted() == []
     assert len(w.channels.enqueued) == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_quotes_the_request_of_the_cut_off_turn(db: SqlitePool) -> None:
+    # A thread's first turn cut off before it ended: the checkpointer saved nothing, so the
+    # resumed turn must carry what the user asked for.
+    w = _World(db)
+    tid = await w.thread()
+    request = "剪这部剧的原声高光。剧名：Sorry Ex {端原生 68660}"
+    w.repo.upsert(_marker(tid, metadata={"thread_id": tid, RESUME_REQUEST_KEY: request}))
+    await w.resume().resume_interrupted()
+    [(_, msg)] = w.channels.enqueued
+    assert msg.text == (
+        tr("threads.auto_resume_prompt", "zh")
+        + "\n\n"
+        + tr("threads.auto_resume_request", "zh", request=request)
+    )
+    assert msg.text.endswith(request)
+    assert RESUME_REQUEST_KEY not in msg.metadata
 
 
 @pytest.mark.asyncio
