@@ -12,6 +12,7 @@ from octop.infra.desktop import desktop_shell_enabled
 from octop.infra.gateway.turn_resume import WebTurnResume
 from octop.infra.server import OctopServer
 from octop.infra.utils.accept_errors import coalesce_accept_errors
+from octop.infra.utils.ws_keepalive import KeepaliveWebSocketProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,7 @@ async def run_foreground(
             ssl_certfile=plan.ssl_certfile,
             ssl_keyfile=plan.ssl_keyfile,
             ws_max_size=BRIDGE_WS_MAX_BYTES,
+            ws=KeepaliveWebSocketProtocol,
             ws_ping_interval=_WS_PING_INTERVAL,
             ws_ping_timeout=_WS_PING_TIMEOUT,
             timeout_graceful_shutdown=_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT,
@@ -185,6 +187,7 @@ async def run_foreground(
             ssl_certfile=plan.ssl_certfile,
             ssl_keyfile=plan.ssl_keyfile,
             ws_max_size=BRIDGE_WS_MAX_BYTES,
+            ws=KeepaliveWebSocketProtocol,
             ws_ping_interval=_WS_PING_INTERVAL,
             ws_ping_timeout=_WS_PING_TIMEOUT,
             timeout_graceful_shutdown=_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT,
