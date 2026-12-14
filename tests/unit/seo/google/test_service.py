@@ -50,8 +50,8 @@ async def test_connect_stores_an_encrypted_grant_and_burns_the_state(google_env)
     assert (query["access_type"][0], query["code_challenge_method"][0]) == ("offline", "S256")
     assert location == "/workbench/seo-workbench.main?project=p&seo_google=connected"
     accounts = (await service.status(user, BASE))["accounts"]
-    assert [(a["email"], a["search_console"], a["analytics"]) for a in accounts] == [
-        ("owner@example.com", True, True)
+    assert [(a["email"], a["search_console"], a["analytics"], a["bigquery"]) for a in accounts] == [
+        ("owner@example.com", True, True, True)
     ]
     stored = repos.seo_google_repo.grants(user)[0]["credentials"]
     assert "at-1" not in stored and "rt-1" not in stored
@@ -94,6 +94,17 @@ async def test_a_grant_without_data_scopes_is_not_saved(google_env):
     _state, _query, location = await _connect(service, fake, user)
     assert location.endswith("seo_google_error=scope_not_granted")
     assert repos.seo_google_repo.grants(user) == []
+
+
+async def test_a_grant_without_bigquery_still_serves_search_console_and_analytics(google_env):
+    service, _seo, _repos, user, _other, fake, _clock = google_env
+    fake.scope = f"openid email {oauth.GSC_SCOPE} {oauth.GA4_SCOPE}"
+    _state, _query, location = await _connect(service, fake, user)
+    assert location.endswith("seo_google=connected")
+    accounts = (await service.status(user, BASE))["accounts"]
+    assert [(a["search_console"], a["analytics"], a["bigquery"]) for a in accounts] == [
+        (True, True, False)
+    ]
 
 
 async def test_reconsent_keeps_the_refresh_token_google_left_out(google_env):

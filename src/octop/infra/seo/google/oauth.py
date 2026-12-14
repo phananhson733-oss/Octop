@@ -19,7 +19,9 @@ AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 GSC_SCOPE = "https://www.googleapis.com/auth/webmasters.readonly"
 GA4_SCOPE = "https://www.googleapis.com/auth/analytics.readonly"
-SCOPES = ("openid", "email", GSC_SCOPE, GA4_SCOPE)
+# Read-only queries on the GA4 BigQuery export (the site-ops expert in the pick workbench reads it).
+BIGQUERY_SCOPE = "https://www.googleapis.com/auth/bigquery.readonly"
+SCOPES = ("openid", "email", GSC_SCOPE, GA4_SCOPE, BIGQUERY_SCOPE)
 CALLBACK_PATH = "/api/seo/google/callback"
 CLIENT_ID_ENV = "OCTOP_SEO_GOOGLE_CLIENT_ID"
 CLIENT_SECRET_ENV = "OCTOP_SEO_GOOGLE_CLIENT_SECRET"

@@ -40,6 +40,9 @@ class GoogleAccount(BaseModel):
     email: str | None
     search_console: bool = Field(description="The admin granted read-only Search Console access.")
     analytics: bool = Field(description="The admin granted read-only Analytics access.")
+    bigquery: bool = Field(
+        False, description="The admin granted read-only BigQuery access (GA4 export queries)."
+    )
     updated_at: int
 
 
