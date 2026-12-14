@@ -328,6 +328,17 @@ def test_apply_shell_env_allowlist_for_fallback_backends(monkeypatch) -> None:
     assert composite["default"]["inherit_env"] is False
     assert "ASR_API_KEY" not in composite["default"]["env"]
 
+    nested = apply_shell_env_allowlist(
+        {
+            "type": "composite",
+            "default": {"type": "composite", "default": "local_shell", "routes": {}},
+            "routes": {},
+        },
+        None,
+    )
+    assert nested["default"]["default"]["inherit_env"] is False
+    assert "DB_URL_SECRET" not in nested["default"]["default"]["env"]
+
     storage = {"type": "filesystem", "root_dir": "/x"}
     assert apply_shell_env_allowlist(storage, _EXPERT) is storage
 

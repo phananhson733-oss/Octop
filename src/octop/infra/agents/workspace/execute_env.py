@@ -232,21 +232,24 @@ def _local_shell_string_as_dict(backend: Any) -> Any:
 def apply_shell_env_allowlist(backend: Any, published_expert_id: str | None) -> Any:
     """Make a ``local_shell`` spec start from the allowlisted env (no-op when off).
 
-    Handles a top-level ``local_shell`` and a composite's ``default``, in dict
-    or string form. The spec's own ``env`` wins over allowlisted values.
+    Handles a top-level ``local_shell`` and composite ``default`` chains, in
+    dict or string form. The spec's own ``env`` wins over allowlisted values.
     """
     allowed = allowlisted_shell_env(published_expert_id)
     if allowed is None:
         return backend
+    return _restrict_spec(backend, allowed)
+
+
+def _restrict_spec(backend: Any, allowed: Mapping[str, str]) -> Any:
     backend = _local_shell_string_as_dict(backend)
     if not isinstance(backend, dict):
         return backend
     kind = str(backend.get("type") or "").lower()
     if kind == "composite":
         default = backend.get("default")
-        if isinstance(default, dict) and str(default.get("type") or "").lower() == "local_shell":
-            return {**backend, "default": _restrict_local_shell(default, allowed)}
-        return backend
+        restricted = _restrict_spec(default, allowed)
+        return backend if restricted is default else {**backend, "default": restricted}
     if kind == "local_shell":
         return _restrict_local_shell(backend, allowed)
     return backend
