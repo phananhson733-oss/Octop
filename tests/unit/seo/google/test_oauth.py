@@ -21,7 +21,7 @@ def _id_token(**claims):
     return jwt.encode(base | claims, "unused-signing-key-of-32-bytes!!", algorithm="HS256")
 
 
-def test_consent_url_asks_offline_for_both_read_only_scopes():
+def test_consent_url_asks_offline_for_the_read_only_scopes():
     url = oauth.authorize_url(
         client_id="client-1", redirect_uri="https://o.test/cb", state="s", code_challenge="c"
     )
@@ -30,7 +30,8 @@ def test_consent_url_asks_offline_for_both_read_only_scopes():
     assert f"{parts.scheme}://{parts.netloc}{parts.path}" == oauth.AUTH_URL
     assert query["scope"] == (
         "openid email https://www.googleapis.com/auth/webmasters.readonly "
-        "https://www.googleapis.com/auth/analytics.readonly"
+        "https://www.googleapis.com/auth/analytics.readonly "
+        "https://www.googleapis.com/auth/bigquery.readonly"
     )
     assert query["access_type"] == "offline" and "consent" in query["prompt"].split()
     assert (query["state"], query["code_challenge"], query["code_challenge_method"]) == (

@@ -74,6 +74,7 @@ def _account(grant: dict[str, Any]) -> dict[str, Any]:
         "email": grant["email"],
         "search_console": oauth.GSC_SCOPE in grant["scopes"],
         "analytics": oauth.GA4_SCOPE in grant["scopes"],
+        "bigquery": oauth.BIGQUERY_SCOPE in grant["scopes"],
         "updated_at": grant["updated_at"],
     }
 
