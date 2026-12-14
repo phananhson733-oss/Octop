@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+import dataclasses
+import os
 from pathlib import Path
 
-from octop.infra.agents.workspace.execute_env import inject_agent_execute_env
+import pytest
+
+from octop.infra.agents.workspace.execute_env import (
+    SHELL_ENV_ALLOW_EXPERT_PREFIX,
+    SHELL_ENV_ALLOW_VAR,
+    allowlisted_shell_env,
+    apply_shell_env_allowlist,
+    harden_process_environ,
+    inject_agent_execute_env,
+)
 from octop.infra.db.repos.agents import AgentRow
 from octop.infra.utils.env_file import save_env_file
 from octop.infra.utils.paths import PathLayout
@@ -165,3 +176,199 @@ def test_inject_docker_only_sets_platform_defaults(tmp_path: Path, monkeypatch) 
     assert env["OCTOP_AUTH_DIR"] == str(ws / ".octop" / "auth")
     assert spec["environment"]["OCTOP_TCCLI_PROFILE"] == "octop-1"
     assert "GLOBAL_KEY" not in env
+
+
+# --- shell env allowlist -------------------------------------------------------
+
+_EXPERT = "01TESTEXPERT"
+
+
+def _expert_row(published_expert_id: str | None = None) -> AgentRow:
+    return dataclasses.replace(_row("agent-1"), published_expert_id=published_expert_id)
+
+
+def _shell_spec(tmp_path: Path, row: AgentRow, **spec: object) -> dict:
+    paths = PathLayout(tmp_path)
+    paths.ensure_root()
+    ws = paths.ensure_agent_workspace(row.agent_id)
+    return inject_agent_execute_env(
+        {"type": "local_shell", "root_dir": "/", "virtual_mode": True, **spec},
+        paths=paths,
+        row=row,
+        workspace_dir=ws,
+        cfg={"system_files_path": ".octop"},
+    )
+
+
+def _secret_env(monkeypatch) -> None:
+    monkeypatch.setenv("DB_URL_SECRET", "postgres://u:p@h/db")
+    monkeypatch.setenv("ASR_API_KEY", "asr-secret")
+    monkeypatch.setenv("BLOG_TOKEN", "blog-secret")
+    monkeypatch.setenv("TOOL_THREADS", "4")
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+
+
+def test_shell_env_allowlist_off_keeps_inherit(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    monkeypatch.delenv(SHELL_ENV_ALLOW_VAR, raising=False)
+    _secret_env(monkeypatch)
+    spec = _shell_spec(tmp_path, _expert_row(_EXPERT))
+    assert spec["inherit_env"] is True
+    assert "DB_URL_SECRET" not in spec["env"]
+    assert allowlisted_shell_env(_EXPERT) is None
+
+
+def test_shell_env_allowlist_base_only(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    monkeypatch.setenv(SHELL_ENV_ALLOW_VAR, "-")
+    _secret_env(monkeypatch)
+    spec = _shell_spec(tmp_path, _expert_row(_EXPERT), inherit_env=True)
+    env = spec["env"]
+    assert spec["inherit_env"] is False
+    assert env["PATH"] == os.environ["PATH"]
+    assert env["LC_ALL"] == "C.UTF-8"
+    assert env["OCTOP_AGENT_ID"] == "agent-1"
+    for name in ("DB_URL_SECRET", "ASR_API_KEY", "BLOG_TOKEN", "TOOL_THREADS", SHELL_ENV_ALLOW_VAR):
+        assert name not in env
+
+
+def test_shell_env_allowlist_global_and_expert_extras(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    monkeypatch.setenv(SHELL_ENV_ALLOW_VAR, "TOOL_*, not-a-name")
+    monkeypatch.setenv(f"{SHELL_ENV_ALLOW_EXPERT_PREFIX}{_EXPERT}", "ASR_API_KEY")
+    _secret_env(monkeypatch)
+
+    clip = _shell_spec(tmp_path, _expert_row(_EXPERT))["env"]
+    assert clip["TOOL_THREADS"] == "4"
+    assert clip["ASR_API_KEY"] == "asr-secret"
+    assert "BLOG_TOKEN" not in clip
+    assert "DB_URL_SECRET" not in clip
+
+    other = _shell_spec(tmp_path, _expert_row("01OTHER"))["env"]
+    assert other["TOOL_THREADS"] == "4"
+    assert "ASR_API_KEY" not in other
+
+    plain = _shell_spec(tmp_path, _expert_row(None))["env"]
+    assert "ASR_API_KEY" not in plain
+
+
+def test_shell_env_allowlist_spec_env_and_identity_win(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    monkeypatch.setenv(SHELL_ENV_ALLOW_VAR, "OCTOP_AGENT_ID")
+    monkeypatch.setenv("OCTOP_AGENT_ID", "spoofed")
+    spec = _shell_spec(tmp_path, _expert_row(_EXPERT), env={"PATH": "/custom/bin", "MINE": "1"})
+    assert spec["env"]["PATH"] == "/custom/bin"
+    assert spec["env"]["MINE"] == "1"
+    assert spec["env"]["OCTOP_AGENT_ID"] == "agent-1"
+
+
+def test_shell_env_allowlist_leaves_docker_alone(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    monkeypatch.setenv(SHELL_ENV_ALLOW_VAR, "-")
+    _secret_env(monkeypatch)
+    paths = PathLayout(tmp_path)
+    paths.ensure_root()
+    ws = paths.ensure_agent_workspace("agent-1")
+    spec = inject_agent_execute_env(
+        {"type": "docker", "image": "x"},
+        paths=paths,
+        row=_expert_row(_EXPERT),
+        workspace_dir=ws,
+    )
+    assert "inherit_env" not in spec
+    assert "PATH" not in spec["env"]
+
+
+def test_shell_env_allowlist_covers_string_specs(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    monkeypatch.setenv(SHELL_ENV_ALLOW_VAR, "-")
+    _secret_env(monkeypatch)
+    paths = PathLayout(tmp_path)
+    paths.ensure_root()
+    ws = paths.ensure_agent_workspace("agent-1")
+    row = _expert_row(_EXPERT)
+
+    plain = inject_agent_execute_env("local_shell", paths=paths, row=row, workspace_dir=ws)
+    assert plain["type"] == "local_shell"
+    assert plain["inherit_env"] is False
+    assert "DB_URL_SECRET" not in plain["env"]
+    assert plain["env"]["OCTOP_AGENT_ID"] == "agent-1"
+
+    composite = inject_agent_execute_env(
+        {"type": "composite", "default": "local_shell", "routes": {}},
+        paths=paths,
+        row=row,
+        workspace_dir=ws,
+    )
+    assert composite["default"]["inherit_env"] is False
+    assert "DB_URL_SECRET" not in composite["default"]["env"]
+
+
+def test_shell_env_allowlist_string_spec_untouched_when_off(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv(SHELL_ENV_ALLOW_VAR, raising=False)
+    assert apply_shell_env_allowlist("local_shell", _EXPERT) == "local_shell"
+    spec = {"type": "local_shell", "root_dir": "/"}
+    assert apply_shell_env_allowlist(spec, _EXPERT) is spec
+
+
+def test_apply_shell_env_allowlist_for_fallback_backends(monkeypatch) -> None:
+    monkeypatch.setenv(SHELL_ENV_ALLOW_VAR, "-")
+    monkeypatch.setenv(f"{SHELL_ENV_ALLOW_EXPERT_PREFIX}{_EXPERT}", "ASR_API_KEY")
+    _secret_env(monkeypatch)
+
+    spec = apply_shell_env_allowlist({"type": "local_shell", "env": {"MINE": "1"}}, _EXPERT)
+    assert spec["inherit_env"] is False
+    assert spec["env"]["MINE"] == "1"
+    assert spec["env"]["ASR_API_KEY"] == "asr-secret"
+    assert "DB_URL_SECRET" not in spec["env"]
+
+    composite = apply_shell_env_allowlist(
+        {"type": "composite", "default": {"type": "local_shell"}, "routes": {}}, None
+    )
+    assert composite["default"]["inherit_env"] is False
+    assert "ASR_API_KEY" not in composite["default"]["env"]
+
+    nested = apply_shell_env_allowlist(
+        {
+            "type": "composite",
+            "default": {"type": "composite", "default": "local_shell", "routes": {}},
+            "routes": {},
+        },
+        None,
+    )
+    assert nested["default"]["default"]["inherit_env"] is False
+    assert "DB_URL_SECRET" not in nested["default"]["default"]["env"]
+
+    storage = {"type": "filesystem", "root_dir": "/x"}
+    assert apply_shell_env_allowlist(storage, _EXPERT) is storage
+
+
+def test_harden_process_environ_off_without_allowlist(monkeypatch) -> None:
+    monkeypatch.delenv(SHELL_ENV_ALLOW_VAR, raising=False)
+    assert harden_process_environ() is False
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="runs /bin/sh env")
+
+
+@posix_only
+def test_shell_env_allowlist_reaches_harness_execute(tmp_path: Path, monkeypatch) -> None:
+    from octop_harness.backends.local_shell import HarnessLocalShellBackend
+
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    monkeypatch.setenv(SHELL_ENV_ALLOW_VAR, "-")
+    _secret_env(monkeypatch)
+    spec = _shell_spec(tmp_path, _expert_row(_EXPERT))
+    ws = tmp_path / "agents" / "agent-1"
+    backend = HarnessLocalShellBackend(
+        root_dir=str(ws),
+        workspace_dir=str(ws),
+        virtual_mode=False,
+        env=spec["env"],
+        inherit_env=spec["inherit_env"],
+    )
+    result = backend.execute("env")
+    names = {line.split("=", 1)[0] for line in str(result.output).splitlines() if "=" in line}
+    assert "OCTOP_AGENT_ID" in names
+    assert "PATH" in names
+    assert not names & {"DB_URL_SECRET", "ASR_API_KEY", "BLOG_TOKEN"}

@@ -423,6 +423,11 @@ class OctopServer:
 
         apply_env_file(env_file_path(self.paths.root))
         self._setup_logging()
+        from octop.infra.agents.workspace.execute_env import (  # noqa: PLC0415
+            harden_process_environ,
+        )
+
+        harden_process_environ()
         ensure_nofile_limit()
         from octop.infra.backend.grep_safety import install_safe_grep_fallback  # noqa: PLC0415
         from octop.infra.backend.shell_output import install_shell_output_decoding  # noqa: PLC0415
