@@ -7,10 +7,25 @@ Global admin env (``~/.octop/env``) and workspace ``.env`` are merged at
 ``OCTOP_AUTH_DIR`` / ``OCTOP_SKILLS_DIR`` use agent-facing paths when the
 backend is scoped (bwrap / virtual rootfs), so skill scripts resolve the same
 locations inside the jail. Host paths are still mkdir'd for Octop host ops.
+
+Shell env allowlist: by default a ``local_shell`` command inherits the whole
+Octop process environment, database URLs and API tokens included. When
+``OCTOP_SHELL_ENV_ALLOW`` is set, the shell starts from an empty environment
+instead and gets only the base names below, the names listed in that variable,
+and the names listed in ``OCTOP_SHELL_ENV_ALLOW_EXPERT_<published_expert_id>``
+for agents installed from that template. Items are comma- or space-separated
+names; ``NAME*`` matches a prefix; ``-`` alone means "base names only". The
+platform identity keys and the spec's own ``env`` are always added on top.
 """
 
 from __future__ import annotations
 
+import ctypes
+import logging
+import os
+import re
+import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +42,142 @@ from octop.infra.agents.workspace.dir import (
 from octop.infra.db.repos.agents import AgentRow
 from octop.infra.utils.paths import PathLayout
 
+logger = logging.getLogger(__name__)
+
 _EXECUTE_BACKEND_KINDS = frozenset({"local_shell", "docker"})
+
+SHELL_ENV_ALLOW_VAR = "OCTOP_SHELL_ENV_ALLOW"
+SHELL_ENV_ALLOW_EXPERT_PREFIX = "OCTOP_SHELL_ENV_ALLOW_EXPERT_"
+
+# Non-secret names a shell needs to find programs, decode text, reach the
+# network and write temp files, on POSIX and Windows.
+BASE_SHELL_ENV_NAMES = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "TMPDIR",
+        "HOSTNAME",
+        "DISPLAY",
+        "PYTHONUNBUFFERED",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "WINDIR",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "USERNAME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+    }
+)
+BASE_SHELL_ENV_PREFIXES = ("LC_",)
+
+_ALLOW_ITEM_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\*?$")
+
+
+def _parse_allow_items(raw: str, *, source: str) -> tuple[set[str], list[str]]:
+    names: set[str] = set()
+    prefixes: list[str] = []
+    for item in re.split(r"[\s,]+", raw.strip()):
+        if not item or item == "-":
+            continue
+        if not _ALLOW_ITEM_RE.match(item):
+            logger.warning("%s: ignoring %r (not an env var name)", source, item)
+            continue
+        if item.endswith("*"):
+            prefixes.append(item[:-1])
+        else:
+            names.add(item)
+    return names, prefixes
+
+
+def shell_env_allowlist_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """True when ``OCTOP_SHELL_ENV_ALLOW`` turns the shell env allowlist on."""
+    env = os.environ if environ is None else environ
+    return bool((env.get(SHELL_ENV_ALLOW_VAR) or "").strip())
+
+
+_PR_SET_DUMPABLE = 4
+
+
+def harden_process_environ() -> bool:
+    """Hide this process's ``/proc/<pid>/environ`` from its shell children.
+
+    A shell child runs as the same uid, so it can read the parent's initial
+    environment from ``/proc/$PPID/environ`` and undo the allowlist. Marking
+    the process non-dumpable makes those files readable only with
+    ``CAP_SYS_PTRACE``, which a container shell does not hold. Children reset
+    the flag on ``exec``, so this protects the Octop process only. Linux only,
+    and only while the allowlist is on.
+    """
+    if sys.platform != "linux" or not shell_env_allowlist_enabled():
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+            logger.warning("prctl(PR_SET_DUMPABLE, 0) failed: errno %s", ctypes.get_errno())
+            return False
+    except (OSError, AttributeError) as exc:
+        logger.warning("cannot mark process non-dumpable: %s", exc)
+        return False
+    logger.info("shell env allowlist on; process environ hidden from shell children")
+    return True
+
+
+def allowlisted_shell_env(
+    published_expert_id: str | None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Process env filtered to the shell allowlist, or ``None`` when it is off."""
+    env = os.environ if environ is None else environ
+    if not shell_env_allowlist_enabled(env):
+        return None
+    names = set(BASE_SHELL_ENV_NAMES)
+    prefixes = list(BASE_SHELL_ENV_PREFIXES)
+    extra_names, extra_prefixes = _parse_allow_items(
+        env.get(SHELL_ENV_ALLOW_VAR, ""), source=SHELL_ENV_ALLOW_VAR
+    )
+    names |= extra_names
+    prefixes += extra_prefixes
+    expert = (published_expert_id or "").strip()
+    if expert:
+        key = f"{SHELL_ENV_ALLOW_EXPERT_PREFIX}{expert}"
+        expert_names, expert_prefixes = _parse_allow_items(env.get(key, ""), source=key)
+        names |= expert_names
+        prefixes += expert_prefixes
+    return {
+        key: value
+        for key, value in env.items()
+        if key in names or any(key.startswith(prefix) for prefix in prefixes)
+    }
 
 
 def _agent_facing_auth_and_skills(
@@ -139,7 +289,14 @@ def inject_agent_execute_env(
     out = dict(backend)
     out["env"] = extra
     if kind == "local_shell":
-        out.setdefault("inherit_env", True)
+        allowed = allowlisted_shell_env(getattr(row, "published_expert_id", None))
+        if allowed is None:
+            out.setdefault("inherit_env", True)
+        else:
+            # Start the shell from the allowlist instead of the whole process
+            # env; the spec's env and the platform identity keys still win.
+            out["env"] = {**allowed, **extra}
+            out["inherit_env"] = False
     if kind == "docker" and "OCTOP_TCCLI_PROFILE" in extra:
         # DockerSandbox reads ``environment``, not the local-shell ``env`` key.
         # Set the profile after any caller-supplied values so a spec cannot
