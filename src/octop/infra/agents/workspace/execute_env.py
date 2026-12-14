@@ -215,6 +215,48 @@ def _agent_facing_auth_and_skills(
     return auth_env, skills_env
 
 
+def _local_shell_string_as_dict(backend: Any) -> Any:
+    """Spell ``"local_shell"`` (alone or as a composite default) as a dict spec."""
+    if isinstance(backend, str) and backend.strip().lower() == "local_shell":
+        return {"type": "local_shell"}
+    if (
+        isinstance(backend, dict)
+        and str(backend.get("type") or "").lower() == "composite"
+        and isinstance(backend.get("default"), str)
+        and backend["default"].strip().lower() == "local_shell"
+    ):
+        return {**backend, "default": {"type": "local_shell"}}
+    return backend
+
+
+def apply_shell_env_allowlist(backend: Any, published_expert_id: str | None) -> Any:
+    """Make a ``local_shell`` spec start from the allowlisted env (no-op when off).
+
+    Handles a top-level ``local_shell`` and a composite's ``default``, in dict
+    or string form. The spec's own ``env`` wins over allowlisted values.
+    """
+    allowed = allowlisted_shell_env(published_expert_id)
+    if allowed is None:
+        return backend
+    backend = _local_shell_string_as_dict(backend)
+    if not isinstance(backend, dict):
+        return backend
+    kind = str(backend.get("type") or "").lower()
+    if kind == "composite":
+        default = backend.get("default")
+        if isinstance(default, dict) and str(default.get("type") or "").lower() == "local_shell":
+            return {**backend, "default": _restrict_local_shell(default, allowed)}
+        return backend
+    if kind == "local_shell":
+        return _restrict_local_shell(backend, allowed)
+    return backend
+
+
+def _restrict_local_shell(spec: dict[str, Any], allowed: Mapping[str, str]) -> dict[str, Any]:
+    own = {str(k): str(v) for k, v in dict(spec.get("env") or {}).items()}
+    return {**spec, "env": {**allowed, **own}, "inherit_env": False}
+
+
 def agent_execute_env_defaults(
     *,
     paths: PathLayout,
@@ -253,6 +295,8 @@ def inject_agent_execute_env(
     cfg: dict[str, Any] | None = None,
 ) -> Any:
     """Fold Octop platform identity into shell/sandbox backend specs."""
+    if shell_env_allowlist_enabled():
+        backend = _local_shell_string_as_dict(backend)
     if not isinstance(backend, dict):
         return backend
 
@@ -289,14 +333,8 @@ def inject_agent_execute_env(
     out = dict(backend)
     out["env"] = extra
     if kind == "local_shell":
-        allowed = allowlisted_shell_env(getattr(row, "published_expert_id", None))
-        if allowed is None:
-            out.setdefault("inherit_env", True)
-        else:
-            # Start the shell from the allowlist instead of the whole process
-            # env; the spec's env and the platform identity keys still win.
-            out["env"] = {**allowed, **extra}
-            out["inherit_env"] = False
+        out.setdefault("inherit_env", True)
+        return apply_shell_env_allowlist(out, getattr(row, "published_expert_id", None))
     if kind == "docker" and "OCTOP_TCCLI_PROFILE" in extra:
         # DockerSandbox reads ``environment``, not the local-shell ``env`` key.
         # Set the profile after any caller-supplied values so a spec cannot

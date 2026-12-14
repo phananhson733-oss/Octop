@@ -12,6 +12,7 @@ from octop.infra.agents.workspace.execute_env import (
     SHELL_ENV_ALLOW_EXPERT_PREFIX,
     SHELL_ENV_ALLOW_VAR,
     allowlisted_shell_env,
+    apply_shell_env_allowlist,
     harden_process_environ,
     inject_agent_execute_env,
 )
@@ -276,6 +277,59 @@ def test_shell_env_allowlist_leaves_docker_alone(tmp_path: Path, monkeypatch) ->
     )
     assert "inherit_env" not in spec
     assert "PATH" not in spec["env"]
+
+
+def test_shell_env_allowlist_covers_string_specs(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    monkeypatch.setenv(SHELL_ENV_ALLOW_VAR, "-")
+    _secret_env(monkeypatch)
+    paths = PathLayout(tmp_path)
+    paths.ensure_root()
+    ws = paths.ensure_agent_workspace("agent-1")
+    row = _expert_row(_EXPERT)
+
+    plain = inject_agent_execute_env("local_shell", paths=paths, row=row, workspace_dir=ws)
+    assert plain["type"] == "local_shell"
+    assert plain["inherit_env"] is False
+    assert "DB_URL_SECRET" not in plain["env"]
+    assert plain["env"]["OCTOP_AGENT_ID"] == "agent-1"
+
+    composite = inject_agent_execute_env(
+        {"type": "composite", "default": "local_shell", "routes": {}},
+        paths=paths,
+        row=row,
+        workspace_dir=ws,
+    )
+    assert composite["default"]["inherit_env"] is False
+    assert "DB_URL_SECRET" not in composite["default"]["env"]
+
+
+def test_shell_env_allowlist_string_spec_untouched_when_off(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv(SHELL_ENV_ALLOW_VAR, raising=False)
+    assert apply_shell_env_allowlist("local_shell", _EXPERT) == "local_shell"
+    spec = {"type": "local_shell", "root_dir": "/"}
+    assert apply_shell_env_allowlist(spec, _EXPERT) is spec
+
+
+def test_apply_shell_env_allowlist_for_fallback_backends(monkeypatch) -> None:
+    monkeypatch.setenv(SHELL_ENV_ALLOW_VAR, "-")
+    monkeypatch.setenv(f"{SHELL_ENV_ALLOW_EXPERT_PREFIX}{_EXPERT}", "ASR_API_KEY")
+    _secret_env(monkeypatch)
+
+    spec = apply_shell_env_allowlist({"type": "local_shell", "env": {"MINE": "1"}}, _EXPERT)
+    assert spec["inherit_env"] is False
+    assert spec["env"]["MINE"] == "1"
+    assert spec["env"]["ASR_API_KEY"] == "asr-secret"
+    assert "DB_URL_SECRET" not in spec["env"]
+
+    composite = apply_shell_env_allowlist(
+        {"type": "composite", "default": {"type": "local_shell"}, "routes": {}}, None
+    )
+    assert composite["default"]["inherit_env"] is False
+    assert "ASR_API_KEY" not in composite["default"]["env"]
+
+    storage = {"type": "filesystem", "root_dir": "/x"}
+    assert apply_shell_env_allowlist(storage, _EXPERT) is storage
 
 
 def test_harden_process_environ_off_without_allowlist(monkeypatch) -> None:

@@ -5051,7 +5051,13 @@ class AgentManager:
             }
         elif self._spec_is_opensandbox(backend):
             ensure_opensandbox_deps(allow_install=True)
+        from octop.infra.agents.workspace.execute_env import (  # noqa: PLC0415
+            apply_shell_env_allowlist,
+        )
         from octop.infra.backend.compat import adapt_backend_protocol  # noqa: PLC0415
+
+        # Stopped-agent fallbacks still run cron scripts: same shell env policy.
+        backend = apply_shell_env_allowlist(backend, row.published_expert_id)
 
         return BackendWorkspace(
             adapt_backend_protocol(resolve_octop_backend(backend, workspace_dir=workspace_dir)),

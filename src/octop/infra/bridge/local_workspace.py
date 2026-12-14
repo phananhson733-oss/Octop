@@ -150,10 +150,13 @@ def open_local_workspace(directory: str, connection_id: str) -> LocalWorkspaceGr
     from octop_harness.backends.workspace import BackendWorkspace
 
     from octop.infra.agents.teams.file_target import host_can_execute
+    from octop.infra.agents.workspace.execute_env import apply_shell_env_allowlist
     from octop.infra.backend.compat import adapt_backend_protocol
     from octop.infra.backend.resolve_backend import resolve_octop_backend
 
-    spec = {"type": "local_shell", "root_dir": str(resolved), "virtual_mode": True}
+    spec = apply_shell_env_allowlist(
+        {"type": "local_shell", "root_dir": str(resolved), "virtual_mode": True}, None
+    )
     backend = adapt_backend_protocol(resolve_octop_backend(spec, workspace_dir=resolved))
     workspace = BackendWorkspace(backend, resolved)
     grant = LocalWorkspaceGrant(
