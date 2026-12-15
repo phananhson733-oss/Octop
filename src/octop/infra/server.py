@@ -434,6 +434,9 @@ class OctopServer:
 
         install_safe_grep_fallback()
         install_shell_output_decoding()
+        from octop.infra.backend.shell_user import install_shell_user  # noqa: PLC0415
+
+        install_shell_user(self.paths.root)
         config = ensure_mobile_capabilities_probed(self.paths.config)
         self.config = config
 
@@ -513,6 +516,9 @@ class OctopServer:
                 except Exception:
                     logger.exception("cleanup after a failed control-plane boot failed")
             raise
+        from octop.infra.backend.shell_user import refresh_octop_home_privacy  # noqa: PLC0415
+
+        refresh_octop_home_privacy(self.paths.root)
 
     async def _boot_runtime(self, config: OctopConfig) -> None:
         assert self.services is not None

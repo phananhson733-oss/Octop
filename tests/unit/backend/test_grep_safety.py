@@ -197,3 +197,15 @@ class _RecordingSubprocess:
     @property
     def PIPE(self) -> str:
         return "pipe"
+
+
+def test_file_argument_searches_that_file_only(tmp_path: Path) -> None:
+    install_safe_grep_fallback()
+    (tmp_path / "a.txt").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "c.txt").write_text("needle\n", encoding="utf-8")
+    backend = FilesystemBackend(root_dir=tmp_path, virtual_mode=False)
+    results, truncated, error = backend._python_search("needle", tmp_path / "a.txt", None)
+    assert (truncated, error) == (False, None)
+    assert [Path(path).name for path in results] == ["a.txt"]

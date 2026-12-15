@@ -372,3 +372,39 @@ def test_shell_env_allowlist_reaches_harness_execute(tmp_path: Path, monkeypatch
     assert "OCTOP_AGENT_ID" in names
     assert "PATH" in names
     assert not names & {"DB_URL_SECRET", "ASR_API_KEY", "BLOG_TOKEN"}
+
+
+def test_shell_user_marker_per_expert(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    monkeypatch.delenv("OCTOP_SHELL_RUN_AS", raising=False)
+    assert "OCTOP_SHELL_UID" not in _shell_spec(tmp_path, _expert_row(_EXPERT))["env"]
+    monkeypatch.setenv("OCTOP_SHELL_RUN_AS", "10001:10001")
+    monkeypatch.setenv(f"OCTOP_SHELL_RUN_AS_EXPERT_{_EXPERT}", "10002")
+    monkeypatch.setenv(SHELL_ENV_ALLOW_VAR, "-")
+    assert _shell_spec(tmp_path, _expert_row(_EXPERT))["env"]["OCTOP_SHELL_UID"] == "10002"
+    assert _shell_spec(tmp_path, _expert_row(None))["env"]["OCTOP_SHELL_UID"] == "10001"
+    # The spec cannot pick its own uid: Octop's value wins over the spec env.
+    spec = _shell_spec(tmp_path, _expert_row(None), env={"OCTOP_SHELL_UID": "0"})
+    assert spec["env"]["OCTOP_SHELL_UID"] == "10001"
+
+
+@pytest.mark.parametrize(
+    "spec",
+    ["local_shell", {"type": "composite", "default": "local_shell", "routes": {}}],
+)
+def test_shell_user_marker_for_string_specs_without_allowlist(
+    tmp_path: Path, monkeypatch, spec: object
+) -> None:
+    monkeypatch.setenv("OCTOP_HOME", str(tmp_path))
+    monkeypatch.delenv(SHELL_ENV_ALLOW_VAR, raising=False)
+    monkeypatch.setenv("OCTOP_SHELL_RUN_AS", "10001:10001")
+    monkeypatch.setenv(f"OCTOP_SHELL_RUN_AS_EXPERT_{_EXPERT}", "10002")
+    row = _expert_row(_EXPERT)
+    paths = PathLayout(tmp_path)
+    paths.ensure_root()
+    ws = paths.ensure_agent_workspace(row.agent_id)
+    out = inject_agent_execute_env(
+        spec, paths=paths, row=row, workspace_dir=ws, cfg={"system_files_path": ".octop"}
+    )
+    shell = out["default"] if out.get("type") == "composite" else out
+    assert shell["env"]["OCTOP_SHELL_UID"] == "10002"

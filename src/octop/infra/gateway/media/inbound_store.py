@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import shutil
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -510,10 +511,18 @@ def _place_local_file(
     if preserve_source:
         shutil.copyfile(source, local)
         return True
+    placeholder = local.stat()
     try:
         os.replace(source, local)
     except OSError:  # different filesystem
         shutil.move(str(source), str(local))
+    # The moved file is a new inode: keep the placeholder's group and mode so
+    # an agent shell running as another user can still use the upload.
+    if hasattr(os, "chown"):  # not on Windows
+        with contextlib.suppress(OSError):
+            os.chown(local, -1, placeholder.st_gid)
+    with contextlib.suppress(OSError):
+        os.chmod(local, stat.S_IMODE(placeholder.st_mode))
     return True
 
 

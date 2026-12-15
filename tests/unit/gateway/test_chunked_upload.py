@@ -248,6 +248,48 @@ async def test_write_inbound_file_moves_source(tmp_path: Path) -> None:
     assert await read_inbound_bytes(workspace, stored.path) == DATA
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+async def test_write_inbound_file_keeps_placeholder_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The moved upload is a new inode; it keeps the placeholder's mode (group-writable)."""
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    workspace = BackendWorkspace(
+        LocalShellBackend(root_dir=str(ws_dir), virtual_mode=False), ws_dir
+    )
+    original_place = inbound_store._place_local_file
+
+    def place(source: Path, ws: BackendWorkspace, path: str, **kwargs: object) -> bool:
+        local = ws.materialize_local(path)
+        assert local is not None
+        local.chmod(0o664)
+        return original_place(source, ws, path, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(inbound_store, "_place_local_file", place)
+    source = tmp_path / "upload.bin"
+    source.write_bytes(DATA)
+    source.chmod(0o600)
+    stored = await write_inbound_file(workspace, source, filename="a.mp4", media_type="video/mp4")
+    assert (ws_dir / stored.path).stat().st_mode & 0o777 == 0o664
+
+
+async def test_write_inbound_file_without_chown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows has no ``os.chown``: placing the upload must still succeed."""
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    workspace = BackendWorkspace(
+        LocalShellBackend(root_dir=str(ws_dir), virtual_mode=False), ws_dir
+    )
+    monkeypatch.delattr(os, "chown", raising=False)
+    source = tmp_path / "upload.bin"
+    source.write_bytes(DATA)
+    stored = await write_inbound_file(workspace, source, filename="a.mp4", media_type="video/mp4")
+    assert await read_inbound_bytes(workspace, stored.path) == DATA
+
+
 async def test_write_inbound_file_removes_placeholder_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

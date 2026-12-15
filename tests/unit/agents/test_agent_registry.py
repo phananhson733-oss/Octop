@@ -1314,3 +1314,34 @@ def test_workspace_for_agent_falls_back_when_not_running(tmp_path: Path, monkeyp
 
     assert workspace is not None
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("spec", ["local_shell", {"type": "local_shell", "root_dir": "/"}])
+def test_stopped_agent_fallback_runs_as_the_expert_shell_user(
+    tmp_path: Path, monkeypatch, spec: object
+) -> None:
+    """Cron scripts of a stopped expert keep its shell uid and read .env via the workspace."""
+    import json  # noqa: PLC0415
+
+    from octop_harness.backends.local_shell import HarnessLocalShellBackend  # noqa: PLC0415
+
+    monkeypatch.setenv("OCTOP_SHELL_RUN_AS", "10001:10001")
+    monkeypatch.setenv("OCTOP_SHELL_RUN_AS_EXPERT_01CLIP", "10002")
+    monkeypatch.delenv("OCTOP_SHELL_ENV_ALLOW", raising=False)
+    services = _make_services(tmp_path)
+    registry = _attach_registry(services, _make_fake_hm())
+    services.repos.agent_repo.create(
+        agent_id="idle2",
+        user_id=None,
+        name="idle-expert",
+        published_expert_id="01CLIP",
+        config_json=json.dumps({"backend": spec}),
+    )
+
+    workspace = registry.workspace_for_agent("idle2")
+
+    assert workspace is not None
+    shell = getattr(workspace.backend, "default", workspace.backend)
+    assert isinstance(shell, HarnessLocalShellBackend)
+    assert shell._extra_env["OCTOP_SHELL_UID"] == "10002"
+    assert shell._workspace_dotenv_reader is not None
