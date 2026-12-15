@@ -234,7 +234,13 @@ def _safe_python_search(
         return "One or more files could not be fully searched:\n" + "\n".join(file_errors)
 
     try:
-        for dirpath, dirnames, filenames in os.walk(os.fspath(root), followlinks=False):
+        # A file argument searches that file only, like deepagents' own search.
+        walk = (
+            os.walk(os.fspath(root), followlinks=False)
+            if root == base_full
+            else iter([(os.fspath(root), [], [base_full.name])])
+        )
+        for dirpath, dirnames, filenames in walk:
             if time.monotonic() > deadline:
                 _log_timeout()
                 return results, True, None

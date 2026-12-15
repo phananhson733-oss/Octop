@@ -210,3 +210,19 @@ def test_cli_update_refuses_shell_owned(monkeypatch: pytest.MonkeyPatch) -> None
     with pytest.raises(SystemExit) as exc:
         update.callback(check=False, yes=True, verbose=False, allow_prerelease=False)
     assert exc.value.code == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_save_env_file_is_owner_only(tmp_path: Path) -> None:
+    """The env file holds credentials: owner-only even under a group-friendly umask."""
+    path = tmp_path / "env"
+    old = os.umask(0o002)
+    try:
+        save_env_file(path, {"SOME_KEY": "v"})
+        assert path.stat().st_mode & 0o777 == 0o600
+        path.chmod(0o664)
+        save_env_file(path, {"SOME_KEY": "w"})
+        assert path.stat().st_mode & 0o777 == 0o600
+    finally:
+        os.umask(old)
+    assert "SOME_KEY=w" in path.read_text()

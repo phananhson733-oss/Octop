@@ -5051,19 +5051,37 @@ class AgentManager:
             }
         elif self._spec_is_opensandbox(backend):
             ensure_opensandbox_deps(allow_install=True)
+        from octop_harness.backends.local_shell import (  # noqa: PLC0415
+            HarnessLocalShellBackend,
+        )
+        from octop_harness.runtime_env import backend_workspace_dotenv_reader  # noqa: PLC0415
+
         from octop.infra.agents.workspace.execute_env import (  # noqa: PLC0415
             apply_shell_env_allowlist,
+            apply_shell_user_marker,
         )
         from octop.infra.backend.compat import adapt_backend_protocol  # noqa: PLC0415
 
-        # Stopped-agent fallbacks still run cron scripts: same shell env policy.
+        # Stopped-agent fallbacks still run cron scripts: same shell env policy
+        # and the same shell user as the live agent.
         backend = apply_shell_env_allowlist(backend, row.published_expert_id)
+        backend = apply_shell_user_marker(backend, row.published_expert_id)
 
-        return BackendWorkspace(
-            adapt_backend_protocol(resolve_octop_backend(backend, workspace_dir=workspace_dir)),
+        resolved = adapt_backend_protocol(
+            resolve_octop_backend(backend, workspace_dir=workspace_dir)
+        )
+        workspace = BackendWorkspace(
+            resolved,
             workspace_dir,
             system_files_path=system_files_path_from_config(cfg),
         )
+        # Read the workspace ``.env`` through the workspace (contained, and
+        # judged as the shell user while the file tools are guarded), as the
+        # live harness does, instead of a direct host read that follows links.
+        shell = getattr(resolved, "default", resolved)
+        if isinstance(shell, HarnessLocalShellBackend):
+            shell.set_workspace_dotenv_reader(backend_workspace_dotenv_reader(workspace))
+        return workspace
 
     async def _seed_expert_template(self, row: AgentRow, template_name: str) -> None:
         """Copy bundled expert files into the agent workspace before harness start."""

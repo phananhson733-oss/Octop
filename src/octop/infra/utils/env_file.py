@@ -129,7 +129,14 @@ def format_env_file(values: dict[str, str]) -> str:
 
 
 def save_env_file(path: Path, values: dict[str, str]) -> None:
+    """Write ``values`` to ``path``, readable by the owner only (it holds secrets)."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(format_env_file(values))
+        return
     path.write_text(format_env_file(values), encoding="utf-8")
 
 

@@ -39,6 +39,7 @@ from octop.infra.agents.workspace.dir import (
     system_files_path_from_config,
     uses_scoped_workspace_default,
 )
+from octop.infra.backend.shell_user import SHELL_UID_ENV, shell_uid_for_agent
 from octop.infra.db.repos.agents import AgentRow
 from octop.infra.utils.paths import PathLayout
 
@@ -241,6 +242,33 @@ def apply_shell_env_allowlist(backend: Any, published_expert_id: str | None) -> 
     return _restrict_spec(backend, allowed)
 
 
+def apply_shell_user_marker(backend: Any, published_expert_id: str | None) -> Any:
+    """Set the shell uid marker on a ``local_shell`` spec (no-op when the switch is off).
+
+    Handles a top-level ``local_shell`` and composite ``default`` chains, in
+    dict or string form. Octop's value wins over the spec's own ``env``.
+    """
+    shell_uid = shell_uid_for_agent(published_expert_id)
+    if shell_uid is None:
+        return backend
+    return _mark_spec(backend, str(shell_uid))
+
+
+def _mark_spec(backend: Any, marker: str) -> Any:
+    backend = _local_shell_string_as_dict(backend)
+    if not isinstance(backend, dict):
+        return backend
+    kind = str(backend.get("type") or "").lower()
+    if kind == "composite":
+        default = backend.get("default")
+        marked = _mark_spec(default, marker)
+        return backend if marked is default else {**backend, "default": marked}
+    if kind == "local_shell":
+        own = {str(k): str(v) for k, v in dict(backend.get("env") or {}).items()}
+        return {**backend, "env": {**own, SHELL_UID_ENV: marker}}
+    return backend
+
+
 def _restrict_spec(backend: Any, allowed: Mapping[str, str]) -> Any:
     backend = _local_shell_string_as_dict(backend)
     if not isinstance(backend, dict):
@@ -298,7 +326,7 @@ def inject_agent_execute_env(
     cfg: dict[str, Any] | None = None,
 ) -> Any:
     """Fold Octop platform identity into shell/sandbox backend specs."""
-    if shell_env_allowlist_enabled():
+    if shell_env_allowlist_enabled() or shell_uid_for_agent(row.published_expert_id) is not None:
         backend = _local_shell_string_as_dict(backend)
     if not isinstance(backend, dict):
         return backend
@@ -336,6 +364,9 @@ def inject_agent_execute_env(
     out = dict(backend)
     out["env"] = extra
     if kind == "local_shell":
+        shell_uid = shell_uid_for_agent(getattr(row, "published_expert_id", None))
+        if shell_uid is not None:
+            out["env"] = {**extra, SHELL_UID_ENV: str(shell_uid)}
         out.setdefault("inherit_env", True)
         return apply_shell_env_allowlist(out, getattr(row, "published_expert_id", None))
     if kind == "docker" and "OCTOP_TCCLI_PROFILE" in extra:
