@@ -10,6 +10,29 @@ from typing import Any, Protocol, runtime_checkable
 
 from octop.infra.git.binary import GitBinary
 
+# From ``git rev-parse --local-env-vars``: variables that choose which repository,
+# index and objects git uses. An Octop launched from a git hook (or any shell
+# with GIT_DIR set) would otherwise run workspace git against that repository.
+# GIT_CONFIG_PARAMETERS / GIT_CONFIG_COUNT stay: they inject operator config
+# (safe.directory, credential helpers, proxies) and do not pick a repository.
+_REPO_LOCAL_ENV = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    }
+)
+
 
 @runtime_checkable
 class GitTarget(Protocol):
@@ -46,7 +69,7 @@ class HostGitTarget:
     ) -> tuple[int, bytes, bytes]:
         if self._binary is None:
             raise FileNotFoundError("git is not installed")
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items() if k.upper() not in _REPO_LOCAL_ENV}
         env["GIT_TERMINAL_PROMPT"] = "0"
         proc = await asyncio.create_subprocess_exec(
             self._binary.path,
