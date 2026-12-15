@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 
+from tests.support.git_env import isolate_git_env
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Modules whose tests boot OctopServer, real harness, browser tooling, or bwrap.
@@ -91,6 +93,15 @@ def _isolated_user_home(
     ):
         monkeypatch.delenv(key, raising=False)
     return home
+
+
+@pytest.fixture(autouse=True)
+def _isolated_git_env(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strip the caller's ``GIT_*`` env (set by git hooks) before each test."""
+    isolate_git_env(monkeypatch, tmp_path_factory.mktemp("git-config") / "gitconfig")
 
 
 @pytest.fixture
