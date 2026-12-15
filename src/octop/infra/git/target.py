@@ -10,15 +10,15 @@ from typing import Any, Protocol, runtime_checkable
 
 from octop.infra.git.binary import GitBinary
 
-# ``git rev-parse --local-env-vars``: variables that choose which repository,
-# index and config git uses. An Octop launched from a git hook (or any shell
+# From ``git rev-parse --local-env-vars``: variables that choose which repository,
+# index and objects git uses. An Octop launched from a git hook (or any shell
 # with GIT_DIR set) would otherwise run workspace git against that repository.
+# GIT_CONFIG_PARAMETERS / GIT_CONFIG_COUNT stay: they inject operator config
+# (safe.directory, credential helpers, proxies) and do not pick a repository.
 _REPO_LOCAL_ENV = frozenset(
     {
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
         "GIT_OBJECT_DIRECTORY",
         "GIT_DIR",
         "GIT_WORK_TREE",
