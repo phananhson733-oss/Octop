@@ -7,6 +7,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -325,3 +326,61 @@ def test_config_reads_an_ordered_fallback_list(
     monkeypatch.setenv("OCTOP_CODEX_FALLBACK_MODEL", f" {_GATEWAY_REF} , ,{_FALLBACK_REF}")
     config = load_config(tmp_path / "config.json")
     assert config.codex_fallback_models == [_GATEWAY_REF, _FALLBACK_REF]
+
+
+def _resolve_subagents_with(
+    monkeypatch: pytest.MonkeyPatch, config: Any, specs: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Run Octop's ``_resolve_subagents`` wrapper over *specs* from a stubbed harness."""
+    from octop_harness import HarnessAgent
+
+    from octop.infra.agents.middleware.subagent_model_access import (
+        install_subagent_model_guard,
+    )
+
+    monkeypatch.setattr(
+        HarnessAgent,
+        "_resolve_subagents",
+        lambda self, *, parent_tools=None: [dict(spec) for spec in specs],
+    )
+    install_subagent_model_guard()
+    agent = SimpleNamespace(_config=config, _build_seed_model=lambda: "seed")
+    return HarnessAgent._resolve_subagents(agent)  # type: ignore[arg-type]
+
+
+def test_subagents_get_the_parent_quota_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from octop.infra.agents.middleware.subagent_model_access import (
+        SubagentModelAccessMiddleware,
+        SubagentModelGuard,
+    )
+
+    fallback = _middleware(_quota(100), _Built())
+    guard = SubagentModelGuard(
+        model_allowed=lambda uid, ref: True,
+        is_model_usable=lambda ref: True,
+        resolve_fallback=lambda uid: None,
+        get_chat_model=lambda ref: ref,
+    )
+    config = SimpleNamespace(_octop_subagent_model_guard=guard, middleware=[object(), fallback])
+
+    [spec] = _resolve_subagents_with(monkeypatch, config, [{"name": "general-purpose"}])
+
+    access, quota = spec["middleware"]
+    assert isinstance(access, SubagentModelAccessMiddleware)
+    assert quota is fallback
+
+
+def test_subagents_get_the_quota_fallback_without_a_model_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fallback = _middleware(_quota(100), _Built())
+    config = SimpleNamespace(middleware=[fallback])
+    compiled = {"name": "compiled", "runnable": object()}
+
+    declared, untouched = _resolve_subagents_with(
+        monkeypatch, config, [{"name": "general-purpose", "model": "X/y"}, compiled]
+    )
+
+    assert declared["middleware"] == [fallback]
+    assert declared["model"] == "X/y"
+    assert "middleware" not in untouched
