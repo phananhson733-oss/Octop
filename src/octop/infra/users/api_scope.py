@@ -19,7 +19,9 @@ from octop.infra.errors import ErrorCode, OctopError
 POLICY_API_SCOPE = "api_scope"
 # Only the Workbench's plugin pages (with ``allowed_plugin_ui``) and the account itself.
 API_SCOPE_WORKBENCH = "workbench"
-API_SCOPES = frozenset({API_SCOPE_WORKBENCH})
+# Chat with the account's own experts and the SEO workbench, and the account itself.
+API_SCOPE_CONSULTANT = "consultant"
+API_SCOPES = frozenset({API_SCOPE_WORKBENCH, API_SCOPE_CONSULTANT})
 # Stored value we cannot read: allow nothing beyond signing out.
 API_SCOPE_NONE = "none"
 

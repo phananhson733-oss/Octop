@@ -1,0 +1,136 @@
+"""``api_scope=consultant``: chat with one's own experts and the SEO workbench, nothing else."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+from octop.api.middleware import api_scope
+from tests.support.auth import bearer, login
+
+_PASSWORD = "TestPass12"
+
+
+async def _consultant(c: Any, srv: Any, auth: dict[str, str]) -> tuple[dict[str, str], str, str]:
+    """A consultant account, its own agent id and an admin agent id."""
+    role = await c.post(
+        "/api/users/roles",
+        headers=auth,
+        json={
+            "user_role_name": "外部·网站运营顾问",
+            "permissions": ["experts", "seo"],
+            "policies": [
+                {"name": "api_scope", "value": "consultant"},
+                {"name": "seo_access", "value": "read_only"},
+            ],
+        },
+    )
+    assert role.status_code == 201, role.text
+    user = await c.post(
+        "/api/users",
+        headers=auth,
+        json={
+            "username": "consultant",
+            "password": _PASSWORD,
+            "role": role.json()["user_role_id"],
+            "permissions": ["experts", "seo"],
+        },
+    )
+    assert user.status_code == 201, user.text
+    repos = srv.services.repos
+    member = next(u.id for u in repos.user_repo.list() if u.username == "consultant")
+    admin = next(u.id for u in repos.user_repo.list() if u.username != "consultant")
+    repos.agent_repo.create(agent_id="mine", user_id=member, name="Site")
+    repos.agent_repo.create(agent_id="theirs", user_id=admin, name="Internal")
+    headers = bearer(await login(c, username="consultant", password=_PASSWORD))
+    return headers, "mine", "theirs"
+
+
+async def test_consultant_reaches_its_own_chat_and_the_seo_workbench_only(env):
+    c, srv, auth = env
+    me, mine, theirs = await _consultant(c, srv, auth)
+
+    for path in (
+        "/api/auth/me",
+        "/api/preferences",
+        "/api/settings/capabilities",
+        "/api/settings/upload",
+        "/api/agents",
+        f"/api/agents/{mine}",
+        f"/api/agents/{mine}/threads",
+        "/api/seo/projects",
+    ):
+        ok = await c.get(path, headers=me)
+        assert ok.status_code == 200, (path, ok.text)
+    created = await c.post(f"/api/agents/{mine}/threads", headers=me, json={})
+    assert created.status_code != 403, created.text
+
+    # Another account's agent, and every route that runs code on the host or reads secrets.
+    for method, path, body in (
+        ("GET", f"/api/agents/{theirs}", None),
+        ("GET", f"/api/agents/{theirs}/threads", None),
+        ("POST", f"/api/agents/{theirs}/upload", None),
+        ("GET", "/api/agents/missing/threads", None),
+        ("POST", f"/api/agents/{mine}/cron", {"name": "x", "task_type": "script"}),
+        ("POST", f"/api/agents/{mine}/cron/x/run-now", None),
+        ("PUT", f"/api/agents/{mine}/workspace/file", {"path": ".git/config", "content": ""}),
+        ("GET", f"/api/agents/{mine}/workspace/file", None),
+        ("GET", f"/api/agents/{mine}/workspace/download", None),
+        ("POST", f"/api/agents/{mine}/workspace/archive", None),
+        ("POST", f"/api/agents/{mine}/git/stage", {"paths": ["."]}),
+        ("GET", f"/api/agents/{mine}/git/diff", None),
+        ("PATCH", f"/api/agents/{mine}", {"config": {}}),
+        ("POST", "/api/agents", {"name": "x"}),
+        ("GET", "/api/providers", None),
+        ("GET", "/api/connector-instances", None),
+        ("POST", "/api/teams", {"name": "x"}),
+        ("GET", "/api/experts/published", None),
+        ("GET", "/api/knowledge-bases", None),
+        ("POST", "/api/plugins/x/actions/y", {}),
+        ("GET", "/api/browser/harness-sessions", None),
+        ("GET", "/api/users", None),
+    ):
+        denied = await c.request(method, path, headers=me, json=body)
+        assert denied.status_code == 403, (method, path, denied.text)
+
+
+def test_consultant_sockets_are_chat_with_its_own_agents_and_notifications():
+    owns = {"mine"}.__contains__
+    assert api_scope.socket_allows("consultant", "/api/notifications/ws", owns)
+    assert api_scope.socket_allows("consultant", "/api/agents/mine/chat/ws", owns)
+    assert not api_scope.socket_allows("consultant", "/api/agents/theirs/chat/ws", owns)
+    assert not api_scope.socket_allows("consultant", "/api/agents/mine/chat/ws")
+    for path in ("/api/browser-stream/ws", "/api/agents/mine/terminal/ws", "/api/stt-stream"):
+        assert not api_scope.socket_allows("consultant", path, owns), path
+    # The workbench scope keeps every socket closed.
+    assert not api_scope.socket_allows("workbench", "/api/notifications/ws", owns)
+
+
+async def test_the_guard_opens_only_the_consultants_allowed_sockets(monkeypatch):
+    async def resolve(_server: Any, _token: str) -> Any:
+        return SimpleNamespace(id=7, is_admin=False, role="r")
+
+    monkeypatch.setattr(api_scope, "resolve_user_from_token_async", resolve)
+    monkeypatch.setattr(api_scope, "scope_of", lambda _server, _user: "consultant")
+    rows = {"mine": SimpleNamespace(user_id=7), "theirs": SimpleNamespace(user_id=1)}
+    server = SimpleNamespace(services=SimpleNamespace(agent_repo=SimpleNamespace(get=rows.get)))
+    reached: list[str] = []
+    sent: list[dict[str, Any]] = []
+
+    async def app(asgi_scope: dict[str, Any], _receive: Any, _send: Any) -> None:
+        reached.append(asgi_scope["path"])
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    guard = api_scope.WebSocketScopeGuard(app, server=server)
+    for path in (
+        "/api/agents/mine/chat/ws",
+        "/api/agents/theirs/chat/ws",
+        "/api/browser-stream/ws",
+        "/api/notifications/ws",
+    ):
+        ws = {"type": "websocket", "path": path, "query_string": b"token=t"}
+        await guard(ws, None, send)
+    assert reached == ["/api/agents/mine/chat/ws", "/api/notifications/ws"]
+    assert [m["code"] for m in sent] == [4003, 4003]
