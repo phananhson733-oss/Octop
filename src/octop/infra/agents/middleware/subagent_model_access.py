@@ -10,6 +10,7 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from octop_harness.middleware.runtime import runtime_config
 
+from octop.infra.agents.middleware.codex_quota_fallback import CodexQuotaFallbackMiddleware
 from octop.infra.agents.providers.turn_access import current_turn_model_access
 from octop.infra.errors import ErrorCode, OctopError
 from octop.infra.utils.frontmatter import parse_frontmatter
@@ -159,8 +160,16 @@ def install_subagent_model_guard() -> None:
         self: Any, *, parent_tools: list[Any] | None = None
     ) -> list[Any]:
         specs = original(self, parent_tools=parent_tools)
-        guard = getattr(getattr(self, "_config", None), "_octop_subagent_model_guard", None)
-        if not isinstance(guard, SubagentModelGuard):
+        config = getattr(self, "_config", None)
+        guard = getattr(config, "_octop_subagent_model_guard", None)
+        # Subagents do not inherit the parent chain, so a Codex call there would keep
+        # failing with 429 while the parent already answers with the fallback models.
+        quota_fallback = [
+            m
+            for m in getattr(config, "middleware", None) or ()
+            if isinstance(m, CodexQuotaFallbackMiddleware)
+        ]
+        if not isinstance(guard, SubagentModelGuard) and not quota_fallback:
             return specs
         protected: list[dict[str, Any]] = []
         for spec in specs:
@@ -168,15 +177,20 @@ def install_subagent_model_guard() -> None:
                 protected.append(spec)
                 continue
             item = dict(spec)
-            raw_model = item.get("model")
-            pinned = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
-            if pinned is not None:
-                # Replace frontmatter model string before deepagents calls init_chat_model();
-                # SubagentModelAccessMiddleware validates and builds the real chat model per turn.
-                item["model"] = self._build_seed_model()
             middleware = list(item.get("middleware") or ())
-            if not any(isinstance(m, SubagentModelAccessMiddleware) for m in middleware):
-                middleware.append(SubagentModelAccessMiddleware(guard=guard, pinned_ref=pinned))
+            if isinstance(guard, SubagentModelGuard):
+                raw_model = item.get("model")
+                pinned = (
+                    raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+                )
+                if pinned is not None:
+                    # Replace frontmatter model string before deepagents calls init_chat_model();
+                    # SubagentModelAccessMiddleware validates and builds the real chat model.
+                    item["model"] = self._build_seed_model()
+                if not any(isinstance(m, SubagentModelAccessMiddleware) for m in middleware):
+                    middleware.append(SubagentModelAccessMiddleware(guard=guard, pinned_ref=pinned))
+            # After the access middleware, so the fallback sees the model actually called.
+            middleware.extend(m for m in quota_fallback if m not in middleware)
             item["middleware"] = middleware
             protected.append(item)
         return protected
