@@ -51,16 +51,22 @@ class _Backend:
     def __init__(self, *, codex_limited: bool = True, failing: set[str] | None = None) -> None:
         self.codex_limited = codex_limited
         self.failing = failing or set()
+        # Model names whose stream ends without an answer (no content, usage or finish marker)
+        self.empty: set[str] = set()
         self.calls: list[tuple[str, list[BaseMessage], dict[str, Any]]] = []
 
     def _answer(self, model: ChatOpenAI, messages: list[BaseMessage], kwargs: Any) -> str:
         self.calls.append((model.model_name, messages, kwargs))
         if isinstance(model, CodexChatOpenAI):
+            if "codex" in self.empty:
+                return ""
             if self.codex_limited:
                 raise _rate_limited()
             return "from codex"
         if model.model_name in self.failing:
             raise RuntimeError(f"{model.model_name} down")
+        if model.model_name in self.empty:
+            return ""
         return f"from {model.model_name}"
 
     def stream(
@@ -289,4 +295,69 @@ async def test_codex_is_tried_again_after_the_reset(
     reply = await _codex().ainvoke([HumanMessage(content="hi")])
 
     assert reply.content == "from codex"
+    assert models.refs == []
+
+
+async def test_empty_codex_stream_with_used_up_plan_falls_back(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The backend can fail the stream instead of answering 429; a summary must not take
+    # that empty reply as the answer.
+    backend.empty = {"codex"}
+    _install(monkeypatch, _quota(100, reset_at=int(time.time()) + 3600))
+
+    reply = await _codex().ainvoke([HumanMessage(content="summarize")])
+
+    assert reply.content == "from gpt-6.2-sol"
+    assert quota_mod._exhausted_until
+
+
+def test_sync_empty_codex_stream_falls_back(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend.empty = {"codex"}
+    _install(monkeypatch, _quota(100))
+
+    reply = _codex().invoke([HumanMessage(content="summarize")])
+
+    assert reply.content == "from gpt-6.2-sol"
+
+
+async def test_empty_codex_stream_with_allowance_left_is_returned(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend.empty = {"codex"}
+    models = _install(monkeypatch, _quota(40))
+
+    reply = await _codex().ainvoke([HumanMessage(content="hi")])
+
+    assert reply.content == ""
+    assert models.refs == []
+
+
+async def test_empty_fallback_moves_to_the_next(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend.empty = {"gpt-6.2-sol"}
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    _install(monkeypatch, _quota(100))
+
+    reply = await _codex().ainvoke([HumanMessage(content="hi")])
+
+    assert reply.content == "from deepseek-flash"
+
+
+async def test_connection_test_model_reaches_codex(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The provider test must report the 429, not pass on a fallback model's answer.
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    models = _install(monkeypatch, _quota(100))
+    probe = build_codex_chat_model(
+        model_id="gpt-6.2-sol", base_url=CODEX_BASE_URL, api_key="t", quota_fallback=False
+    )
+
+    with pytest.raises(openai.RateLimitError):
+        await probe.ainvoke([HumanMessage(content="ping")])
+
     assert models.refs == []

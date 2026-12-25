@@ -74,9 +74,14 @@ def build_probe_chat_model(
     model_data.setdefault("name", mid)
     if is_codex_base_url(base_url):
         # GGwork Codex device-code login: same client as real chats, so the
-        # connection test means the same thing
+        # connection test means the same thing; without the quota fallback, so a used-up
+        # allowance fails the test instead of passing on another model's answer
         return build_codex_chat_model(
-            model_id=mid, base_url=base_url, api_key=row.api_key or "", headers=headers
+            model_id=mid,
+            base_url=base_url,
+            api_key=row.api_key or "",
+            headers=headers,
+            quota_fallback=False,
         )
     if api_mode is not None:
         model_data["api_mode"] = api_mode

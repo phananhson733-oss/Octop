@@ -25,6 +25,7 @@ from langchain_openai import ChatOpenAI
 from octop_harness.llm.factory import _sanitize_input_messages
 from pydantic import Field
 
+from octop.infra.agents.middleware.blocked_image_retry import is_failed_stream
 from octop.infra.agents.providers.codex_apply import CODEX_PROVIDER_NAME
 from octop.infra.agents.providers.codex_oauth import CODEX_BASE_URL, get_valid_access_token
 from octop.infra.agents.providers.codex_quota import CodexQuotaFallback, portable
@@ -65,6 +66,8 @@ class CodexChatOpenAI(ChatOpenAI):
     store: bool | None = False
     # Nothing is stored, so reasoning is replayed from its encrypted copy
     include: list[str] | None = Field(default_factory=lambda: ["reasoning.encrypted_content"])
+    # Off for the connection test: it must reach Codex, not the fallback models
+    quota_fallback: bool = True
 
     def __init__(self, **kwargs: Any) -> None:
         # Streaming-only backend: invoke() must drain a stream too, and langchain only does
@@ -96,7 +99,9 @@ class CodexChatOpenAI(ChatOpenAI):
         return payload
 
     # The backend only streams (``streaming`` is always on), so every call, invoke() included,
-    # comes through these two.
+    # comes through these two. A stream that ends without an answer (the backend can fail it
+    # instead of answering 429) counts as failed too, so its chunks are held back until one
+    # carries content, a tool call, usage or a finish marker.
     def _stream(
         self,
         messages: list[BaseMessage],
@@ -104,31 +109,36 @@ class CodexChatOpenAI(ChatOpenAI):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> Iterator[ChatGenerationChunk]:
-        fallback = _quota_fallback
+        fallback = _quota_fallback if self.quota_fallback else None
         if fallback is None:
             yield from super()._stream(messages, stop, run_manager, **kwargs)
             return
         if not fallback.known_used_up():
-            yielded = False
+            held = _Held()
             try:
                 for chunk in super()._stream(messages, stop, run_manager, **kwargs):
-                    yielded = True
-                    yield chunk
-                return
+                    yield from held.add(chunk)
             except Exception as exc:
-                if yielded or not _rate_limited(exc) or not fallback.confirm_used_up():
+                if held.open or not _rate_limited(exc) or not fallback.confirm_used_up():
                     raise
+            else:
+                if held.open or not fallback.confirm_used_up():
+                    yield from held.flush()
+                    return
         for model, is_last in _fallback_models(fallback):
-            yielded = False
+            held = _Held()
             try:
                 for chunk in model._stream(_portable(messages), stop, run_manager, **kwargs):
-                    yielded = True
-                    yield chunk
-                return
+                    yield from held.add(chunk)
             except Exception as exc:
-                if yielded or is_last:
+                if held.open or is_last:
                     raise
                 logger.warning("CodexQuotaFallback: %r failed (%r); trying the next", model, exc)
+                continue
+            if held.open or is_last:
+                yield from held.flush()
+                return
+            logger.warning("CodexQuotaFallback: %r returned no answer; trying the next", model)
 
     async def _astream(
         self,
@@ -137,36 +147,69 @@ class CodexChatOpenAI(ChatOpenAI):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
-        fallback = _quota_fallback
+        fallback = _quota_fallback if self.quota_fallback else None
         if fallback is None:
             async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
                 yield chunk
             return
         if not await asyncio.to_thread(fallback.known_used_up):
-            yielded = False
+            held = _Held()
             try:
                 async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
-                    yielded = True
-                    yield chunk
-                return
+                    for out in held.add(chunk):
+                        yield out
             except Exception as exc:
                 if (
-                    yielded
+                    held.open
                     or not _rate_limited(exc)
                     or not await asyncio.to_thread(fallback.confirm_used_up)
                 ):
                     raise
+            else:
+                if held.open or not await asyncio.to_thread(fallback.confirm_used_up):
+                    for out in held.flush():
+                        yield out
+                    return
         for model, is_last in _fallback_models(fallback):
-            yielded = False
+            held = _Held()
             try:
                 async for chunk in model._astream(_portable(messages), stop, run_manager, **kwargs):
-                    yielded = True
-                    yield chunk
-                return
+                    for out in held.add(chunk):
+                        yield out
             except Exception as exc:
-                if yielded or is_last:
+                if held.open or is_last:
                     raise
                 logger.warning("CodexQuotaFallback: %r failed (%r); trying the next", model, exc)
+                continue
+            if held.open or is_last:
+                for out in held.flush():
+                    yield out
+                return
+            logger.warning("CodexQuotaFallback: %r returned no answer; trying the next", model)
+
+
+class _Held:
+    """A stream's chunks, held back until they show an answer."""
+
+    def __init__(self) -> None:
+        self.open = False
+        self._chunks: list[ChatGenerationChunk] = []
+        self._message: Any = None
+
+    def add(self, chunk: ChatGenerationChunk) -> list[ChatGenerationChunk]:
+        """The chunks to pass on now: none until the stream so far is more than a failed one."""
+        if self.open:
+            return [chunk]
+        self._chunks.append(chunk)
+        self._message = chunk.message if self._message is None else self._message + chunk.message
+        if is_failed_stream(self._message):
+            return []
+        self.open = True
+        return self.flush()
+
+    def flush(self) -> list[ChatGenerationChunk]:
+        out, self._chunks = self._chunks, []
+        return out
 
 
 def _rate_limited(exc: BaseException) -> bool:
@@ -232,8 +275,14 @@ def build_codex_chat_model(
     api_key: str | Callable[[], str],
     headers: dict[str, str] | None = None,
     max_retries: int | None = None,
+    quota_fallback: bool = True,
 ) -> CodexChatOpenAI:
-    kwargs: dict[str, Any] = {"model": model_id, "base_url": base_url, "api_key": api_key}
+    kwargs: dict[str, Any] = {
+        "model": model_id,
+        "base_url": base_url,
+        "api_key": api_key,
+        "quota_fallback": quota_fallback,
+    }
     if headers:
         kwargs["default_headers"] = dict(headers)
     if max_retries is not None:
