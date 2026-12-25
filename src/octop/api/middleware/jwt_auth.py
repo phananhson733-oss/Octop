@@ -68,7 +68,13 @@ def install(app: Any, server: Any) -> None:
                 server, raw, method=request.method, path=path
             )
             scope = await asyncio.get_running_loop().run_in_executor(
-                None, request_scope, server, request.state.octop_user, request.method, path
+                None,
+                request_scope,
+                server,
+                request.state.octop_user,
+                request.method,
+                path,
+                request.url.query,
             )
             request.state.octop_api_scope = scope
         except OctopError as exc:

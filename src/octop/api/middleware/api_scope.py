@@ -163,11 +163,58 @@ def agent_owner_check(server: Any, user: Any) -> Callable[[str], bool]:
     return owns
 
 
-def request_scope(server: Any, user: Any, method: str, path: str) -> str | None:
+# Chat attachments a scope may open: the route and the query parameter naming the file.
+# Only a relative path under the agent's ``inbound/`` (uploads) or ``outbound/`` (replies).
+_ATTACHMENTS: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
+    API_SCOPE_CONSULTANT: (
+        (re.compile(_AGENT + r"/media/preview"), "source"),
+        (re.compile(_AGENT + r"/workspace/download"), "path"),
+    ),
+}
+_ATTACHMENT_DIRS = frozenset({"inbound", "outbound"})
+
+
+def attachment_allows(
+    scope: str,
+    method: str,
+    path: str,
+    query: str,
+    owns_agent: Callable[[str], bool] | None = None,
+) -> bool:
+    """Whether ``scope`` may open the chat attachment this GET names."""
+    if ("GET" if method == "HEAD" else method) != "GET":
+        return False
+    for pattern, param in _ATTACHMENTS.get(scope, ()):
+        found = pattern.fullmatch(path)
+        if found is None:
+            continue
+        params = parse_qs(query, keep_blank_values=True)
+        values = params.get(param, [])
+        if len(values) != 1 or "as_user" in params:
+            return False
+        return _attachment_path(values[0]) and _owned(found, owns_agent)
+    return False
+
+
+def _attachment_path(raw: str) -> bool:
+    if ":" in raw or raw.startswith(("/", "\\")):
+        return False
+    parts = raw.replace("\\", "/").split("/")
+    return (
+        len(parts) >= 2
+        and parts[0] in _ATTACHMENT_DIRS
+        and all(part not in ("", ".", "..") for part in parts)
+    )
+
+
+def request_scope(server: Any, user: Any, method: str, path: str, query: str = "") -> str | None:
     """The account's scope, after refusing a request outside it. Blocking (database)."""
     scope = scope_of(server, user)
-    if scope is not None and not scope_allows(
-        scope, method, path, user.id, agent_owner_check(server, user)
+    if scope is None:
+        return None
+    owns = agent_owner_check(server, user)
+    if not scope_allows(scope, method, path, user.id, owns) and not attachment_allows(
+        scope, method, path, query, owns
     ):
         raise forbidden()
     return scope
