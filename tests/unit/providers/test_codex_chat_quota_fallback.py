@@ -51,16 +51,22 @@ class _Backend:
     def __init__(self, *, codex_limited: bool = True, failing: set[str] | None = None) -> None:
         self.codex_limited = codex_limited
         self.failing = failing or set()
+        # Model names whose stream ends without an answer (no content, usage or finish marker)
+        self.empty: set[str] = set()
         self.calls: list[tuple[str, list[BaseMessage], dict[str, Any]]] = []
 
     def _answer(self, model: ChatOpenAI, messages: list[BaseMessage], kwargs: Any) -> str:
         self.calls.append((model.model_name, messages, kwargs))
         if isinstance(model, CodexChatOpenAI):
+            if "codex" in self.empty:
+                return ""
             if self.codex_limited:
                 raise _rate_limited()
             return "from codex"
         if model.model_name in self.failing:
             raise RuntimeError(f"{model.model_name} down")
+        if model.model_name in self.empty:
+            return ""
         return f"from {model.model_name}"
 
     def stream(
@@ -161,7 +167,7 @@ async def test_used_up_plan_answers_with_the_first_fallback_and_is_remembered(
 
     assert reply.content == "from gpt-6.2-sol"
     assert backend.models == ["gpt-6.2-sol", "gpt-6.2-sol"]  # Codex, then Zhizhen
-    assert models.refs == [_GATEWAY_REF]
+    assert models.refs[0] == _GATEWAY_REF
 
     # Later calls (another model instance, e.g. memory's) skip Codex until the reset.
     backend.calls.clear()
@@ -290,3 +296,186 @@ async def test_codex_is_tried_again_after_the_reset(
 
     assert reply.content == "from codex"
     assert models.refs == []
+
+
+async def test_empty_codex_stream_with_used_up_plan_falls_back(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The backend can fail the stream instead of answering 429; a summary must not take
+    # that empty reply as the answer.
+    backend.empty = {"codex"}
+    _install(monkeypatch, _quota(100, reset_at=int(time.time()) + 3600))
+
+    reply = await _codex().ainvoke([HumanMessage(content="summarize")])
+
+    assert reply.content == "from gpt-6.2-sol"
+    assert quota_mod._exhausted_until
+
+
+def test_sync_empty_codex_stream_falls_back(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend.empty = {"codex"}
+    _install(monkeypatch, _quota(100))
+
+    reply = _codex().invoke([HumanMessage(content="summarize")])
+
+    assert reply.content == "from gpt-6.2-sol"
+
+
+async def test_empty_codex_stream_with_allowance_left_is_returned(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend.empty = {"codex"}
+    models = _install(monkeypatch, _quota(40))
+
+    reply = await _codex().ainvoke([HumanMessage(content="hi")])
+
+    assert reply.content == ""
+    assert models.refs == []
+
+
+async def test_empty_fallback_moves_to_the_next(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend.empty = {"gpt-6.2-sol"}
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    _install(monkeypatch, _quota(100))
+
+    reply = await _codex().ainvoke([HumanMessage(content="hi")])
+
+    assert reply.content == "from deepseek-flash"
+
+
+async def test_connection_test_model_reaches_codex(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The provider test must report the 429, not pass on a fallback model's answer.
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    models = _install(monkeypatch, _quota(100))
+    probe = build_codex_chat_model(
+        model_id="gpt-6.2-sol", base_url=CODEX_BASE_URL, api_key="t", quota_fallback=False
+    )
+
+    with pytest.raises(openai.RateLimitError):
+        await probe.ainvoke([HumanMessage(content="ping")])
+
+    assert models.refs == []
+
+
+def _text_only(name: str) -> ChatOpenAI:
+    model = ChatOpenAI(model=name, api_key="k", base_url="http://fallback/v1")
+    object.__setattr__(model, "_harness_supported_input", {"text"})
+    return model
+
+
+async def test_a_call_with_images_tries_vision_fallbacks_first(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Knowledge-base OCR: a text-only fallback gets the image stripped and misses the page.
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    models = _Models(**{"DeepSeek/deepseek-v4-flash": _text_only("deepseek-v4-flash")})
+    _install(monkeypatch, _quota(100), models, refs=("DeepSeek/deepseek-v4-flash", _GATEWAY_REF))
+    page = HumanMessage(
+        content=[
+            {"type": "text", "text": "read this page"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]
+    )
+
+    reply = await _codex().ainvoke([page])
+
+    assert reply.content == "from gpt-6.2-sol"
+
+
+async def test_a_text_call_keeps_the_configured_order(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    models = _Models(**{"DeepSeek/deepseek-v4-flash": _text_only("deepseek-v4-flash")})
+    _install(monkeypatch, _quota(100), models, refs=("DeepSeek/deepseek-v4-flash", _GATEWAY_REF))
+
+    reply = await _codex().ainvoke([HumanMessage(content="hi")])
+
+    assert reply.content == "from deepseek-v4-flash"
+
+
+async def test_a_fallback_that_only_sends_a_finish_reason_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Chat Completions fallbacks put finish_reason on the chunk's generation_info.
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    calls: list[str] = []
+
+    async def astream(model: ChatOpenAI, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        calls.append(model.model_name)
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(content=""), generation_info={"finish_reason": "stop"}
+        )
+
+    monkeypatch.setattr(ChatOpenAI, "_astream", astream)
+    _install(monkeypatch, _quota(100))
+
+    await _codex().ainvoke([HumanMessage(content="hi")])
+
+    assert calls == ["gpt-6.2-sol"]
+
+
+def test_only_the_connection_test_turns_the_fallback_off() -> None:
+    from types import SimpleNamespace
+
+    from octop.infra.agents.providers.probe import build_probe_chat_model
+
+    row = SimpleNamespace(
+        name="openai-codex",
+        kind="openai",
+        base_url=CODEX_BASE_URL,
+        api_key="t",
+        extra_json=None,
+        get_models=lambda: [{"id": "gpt-6.2-sol"}],
+    )
+
+    # OCR, graph extraction and memory review build models this way and keep the fallback
+    assert build_probe_chat_model(row, model_id="gpt-6.2-sol").quota_fallback is True
+    probe = build_probe_chat_model(row, model_id="gpt-6.2-sol", quota_fallback=False)
+    assert probe.quota_fallback is False
+
+
+async def test_no_fallback_answering_raises_instead_of_an_empty_reply(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A summary that took an empty reply would replace the older messages with nothing.
+    from octop.infra.agents.middleware.blocked_image_retry import EmptyModelResponseError
+
+    backend.empty = {"gpt-6.2-sol"}
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    models = _Models(**{_DEEPSEEK_REF: ValueError("unknown provider")})
+    _install(monkeypatch, _quota(100), models)
+
+    with pytest.raises(EmptyModelResponseError):
+        await _codex().ainvoke([HumanMessage(content="summarize")])
+
+
+async def test_a_filtered_fallback_reply_moves_to_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    calls: list[str] = []
+
+    async def astream(model: ChatOpenAI, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        calls.append(model.model_name)
+        if model.model_name == "gpt-6.2-sol":
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(content=""),
+                generation_info={"finish_reason": "content_filter"},
+            )
+            return
+        yield ChatGenerationChunk(message=AIMessageChunk(content="page text"))
+
+    monkeypatch.setattr(ChatOpenAI, "_astream", astream)
+    _install(monkeypatch, _quota(100))
+
+    reply = await _codex().ainvoke([HumanMessage(content="read")])
+
+    assert reply.content == "page text"
+    assert calls == ["gpt-6.2-sol", "deepseek-flash"]
