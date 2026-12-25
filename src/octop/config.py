@@ -157,8 +157,8 @@ class OctopConfig:
     max_upload_mb: int = DEFAULT_MAX_UPLOAD_MB
     browser_idle_timeout_minutes: int = DEFAULT_BROWSER_IDLE_TIMEOUT_MINUTES
     inbound_media_retention_days: int = DEFAULT_INBOUND_MEDIA_RETENTION_DAYS
-    # ``provider/model`` that answers while the ChatGPT login's Codex allowance is used up;
-    # empty keeps Codex agents failing with the provider's 429.
+    # Comma-separated ``provider/model`` refs that answer, in order, while the ChatGPT login's
+    # Codex allowance is used up; empty keeps Codex agents failing with the provider's 429.
     codex_fallback_model: str = ""
     channel_workers: int = DEFAULT_CHANNEL_WORKERS
     web_turn_resume_minutes: int = DEFAULT_WEB_TURN_RESUME_MINUTES
@@ -169,6 +169,11 @@ class OctopConfig:
     @property
     def max_upload_bytes(self) -> int:
         return upload_mb_to_bytes(self.max_upload_mb)
+
+    @property
+    def codex_fallback_models(self) -> list[str]:
+        """``codex_fallback_model`` as an ordered list of refs."""
+        return [ref.strip() for ref in self.codex_fallback_model.split(",") if ref.strip()]
 
 
 def _defaults_for_file() -> dict[str, Any]:

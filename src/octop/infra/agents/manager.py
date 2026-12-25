@@ -5724,13 +5724,13 @@ class AgentManager:
             *(
                 [
                     CodexQuotaFallbackMiddleware(
-                        fallback_ref=self._config.codex_fallback_model,
+                        fallback_refs=self._config.codex_fallback_models,
                         build_model=self._chat_model_for_ref,
                         read_quota=functools.partial(read_codex_quota, self.paths),
                         read_account=functools.partial(read_codex_account, self.paths),
                     )
                 ]
-                if self._config.codex_fallback_model
+                if self._config.codex_fallback_models
                 else []
             ),
             BlockedImageRetryMiddleware(),

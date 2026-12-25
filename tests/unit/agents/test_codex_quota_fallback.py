@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -12,6 +14,7 @@ import openai
 import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
+from octop.config import load_config
 from octop.infra.agents.middleware import codex_quota_fallback as mod
 from octop.infra.agents.middleware.blocked_image_retry import EmptyModelResponseError
 from octop.infra.agents.middleware.codex_quota_fallback import CodexQuotaFallbackMiddleware
@@ -88,14 +91,19 @@ class _Built:
         return self.model
 
 
-def _middleware(quota: Any, built: _Built, account: str = _ACCOUNT) -> CodexQuotaFallbackMiddleware:
+def _middleware(
+    quota: Any,
+    built: _Built,
+    account: str = _ACCOUNT,
+    refs: tuple[str, ...] = (_FALLBACK_REF,),
+) -> CodexQuotaFallbackMiddleware:
     def read() -> tuple[str, CodexQuota]:
         if isinstance(quota, Exception):
             raise quota
         return account, quota
 
     return CodexQuotaFallbackMiddleware(
-        fallback_ref=_FALLBACK_REF,
+        fallback_refs=refs,
         build_model=built,
         read_quota=read,
         read_account=lambda: account,
@@ -248,3 +256,72 @@ async def test_failed_stream_with_used_up_plan_falls_back() -> None:
     mod._reset_exhausted_state()
     with pytest.raises(EmptyModelResponseError):
         await _middleware(_quota(10), _Built()).awrap_model_call(_request(_codex()), handler)  # type: ignore[arg-type]
+
+
+_GATEWAY_REF = "Zhizhen/gpt-6.1-sol"
+
+
+class _ByRef:
+    """Builds a distinct model per ref; refs in *failing* raise when called."""
+
+    def __init__(self, failing: set[str] | None = None) -> None:
+        self.refs: list[str] = []
+        self.failing = failing or set()
+
+    def __call__(self, ref: str) -> str:
+        self.refs.append(ref)
+        return ref
+
+    async def handler(self, req: _Request) -> AIMessage:
+        if isinstance(req.model, mod.CodexChatOpenAI):
+            raise _rate_limited()
+        if req.model in self.failing:
+            raise RuntimeError(f"{req.model} down")
+        return AIMessage(content=f"from {req.model}")
+
+
+async def test_first_fallback_answers_and_later_ones_are_not_built() -> None:
+    built = _ByRef()
+    middleware = _middleware(_quota(100), built, refs=(_GATEWAY_REF, _FALLBACK_REF))  # type: ignore[arg-type]
+
+    result = await middleware.awrap_model_call(_request(_codex()), built.handler)  # type: ignore[arg-type]
+
+    assert result.content == f"from {_GATEWAY_REF}"
+    assert built.refs == [_GATEWAY_REF]
+
+
+async def test_failed_fallback_moves_to_the_next() -> None:
+    built = _ByRef(failing={_GATEWAY_REF})
+    middleware = _middleware(_quota(100), built, refs=(_GATEWAY_REF, _FALLBACK_REF))  # type: ignore[arg-type]
+
+    result = await middleware.awrap_model_call(_request(_codex()), built.handler)  # type: ignore[arg-type]
+
+    assert result.content == f"from {_FALLBACK_REF}"
+    assert built.refs == [_GATEWAY_REF, _FALLBACK_REF]
+
+
+async def test_last_fallback_error_is_raised() -> None:
+    built = _ByRef(failing={_GATEWAY_REF, _FALLBACK_REF})
+    middleware = _middleware(_quota(100), built, refs=(_GATEWAY_REF, _FALLBACK_REF))  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="deepseek"):
+        await middleware.awrap_model_call(_request(_codex()), built.handler)  # type: ignore[arg-type]
+
+
+def test_sync_path_moves_to_the_next_fallback() -> None:
+    built = _ByRef(failing={_GATEWAY_REF})
+    middleware = _middleware(_quota(100), built, refs=(_GATEWAY_REF, _FALLBACK_REF))  # type: ignore[arg-type]
+
+    def handler(req: _Request) -> AIMessage:
+        return asyncio.run(built.handler(req))
+
+    result = middleware.wrap_model_call(_request(_codex()), handler)  # type: ignore[arg-type]
+    assert result.content == f"from {_FALLBACK_REF}"
+
+
+def test_config_reads_an_ordered_fallback_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OCTOP_CODEX_FALLBACK_MODEL", f" {_GATEWAY_REF} , ,{_FALLBACK_REF}")
+    config = load_config(tmp_path / "config.json")
+    assert config.codex_fallback_models == [_GATEWAY_REF, _FALLBACK_REF]
