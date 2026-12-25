@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from octop.infra.errors import ErrorCode, OctopError
@@ -46,6 +47,13 @@ async def validate_chat_mcp_servers(
     if not names:
         return []
     from octop.infra.connectors.service import ConnectorService
+    from octop.infra.users.api_scope import user_id_is_scoped
+
+    # A scoped account would run other accounts' shared connectors with their credentials.
+    if await asyncio.get_running_loop().run_in_executor(
+        None, user_id_is_scoped, server.services.repos, user_id
+    ):
+        raise OctopError(ErrorCode.FORBIDDEN, "connectors are not available to this account")
 
     svc = ConnectorService(
         repo=server.services.repos.connector_repo,

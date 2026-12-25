@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -134,3 +135,39 @@ async def test_the_guard_opens_only_the_consultants_allowed_sockets(monkeypatch)
         await guard(ws, None, send)
     assert reached == ["/api/agents/mine/chat/ws", "/api/notifications/ws"]
     assert [m["code"] for m in sent] == [4003, 4003]
+
+
+async def test_a_consultants_agents_get_no_shell_plugins_or_host_paths(env):
+    c, srv, auth = env
+    _me, mine, theirs = await _consultant(c, srv, auth)
+    registry = srv.app_runtime.agent_registry
+    repos = srv.services.repos
+    host_root = {"type": "local_shell", "root_dir": "/", "virtual_mode": True}
+    for agent_id in (mine, theirs):
+        repos.agent_repo.update_config(agent_id, config_json=json.dumps({"backend": host_root}))
+
+    own = repos.agent_repo.get(mine)
+    workspace = registry.resolve_workspace_dir(mine)
+    assert registry._backend_spec_for_row(own)["root_dir"] == str(workspace)
+    admins = repos.agent_repo.get(theirs)
+    assert registry._backend_spec_for_row(admins)["root_dir"] == "/"
+
+    plugin_tools = [("pick-tools", "pick_search")]
+    confined = registry._scoped_tools_disabled(own, plugin_tools)
+    assert {"execute", "task", "octop_api", "cronjob_create", "pick_search"} <= confined
+    assert registry._scoped_tools_disabled(admins, plugin_tools) == set()
+
+
+async def test_a_consultant_cannot_attach_connectors_to_a_turn(env):
+    import pytest
+
+    from octop.api.common.validators import validate_chat_mcp_servers
+    from octop.infra.errors import OctopError
+
+    c, srv, auth = env
+    await _consultant(c, srv, auth)
+    member = next(u.id for u in srv.services.repos.user_repo.list() if u.username == "consultant")
+    assert await validate_chat_mcp_servers(srv, user_id=member, names=[]) == []
+    with pytest.raises(OctopError) as refused:
+        await validate_chat_mcp_servers(srv, user_id=member, names=["github"])
+    assert refused.value.code == "FORBIDDEN"
