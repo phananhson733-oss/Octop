@@ -171,3 +171,57 @@ async def test_a_consultant_cannot_attach_connectors_to_a_turn(env):
     with pytest.raises(OctopError) as refused:
         await validate_chat_mcp_servers(srv, user_id=member, names=["github"])
     assert refused.value.code == "FORBIDDEN"
+
+
+def test_consultant_attachments_are_its_agents_inbound_and_outbound_files():
+    owns = {"mine"}.__contains__
+    preview = "/api/agents/mine/media/preview"
+    download = "/api/agents/mine/workspace/download"
+    from urllib.parse import parse_qsl
+
+    def allowed(scope: str, method: str, path: str, query: str, owns: Any) -> bool:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        return api_scope.attachment_allows(scope, method, path, pairs, owns)
+
+    assert allowed(
+        "consultant", "GET", preview, "source=inbound%2Fshot.png&mime_type=image%2Fpng", owns
+    )
+    assert allowed("consultant", "GET", download, "path=outbound/report.pdf", owns)
+    # Upload names keep no-break spaces and emoji joiners.
+    assert allowed("consultant", "GET", download, "path=inbound/a%C2%A0b%E2%80%8Dc.png", owns)
+    for query in (
+        "path=SOUL.md",
+        "path=inbound",
+        "path=inbound/../SOUL.md",
+        "path=inbound/./a",
+        "path=/etc/passwd",
+        "path=file:///etc/passwd",
+        "path=..%5Cinbound%5Ca",
+        "path=inbound/a&path=SOUL.md",
+        "path=inbound/a&as_user=1",
+        "path=inbound/a%00",
+        "path=inbound/a%0A",
+        "",
+    ):
+        assert not allowed("consultant", "GET", download, query, owns), query
+    assert not allowed(
+        "consultant", "GET", "/api/agents/theirs/workspace/download", "path=inbound/a", owns
+    )
+    assert not allowed("consultant", "POST", download, "path=inbound/a", owns)
+    assert not allowed("workbench", "GET", download, "path=inbound/a", owns)
+
+
+async def test_the_server_opens_only_a_consultants_own_attachments(env):
+    c, srv, auth = env
+    me, mine, theirs = await _consultant(c, srv, auth)
+    base = f"/api/agents/{mine}/workspace/download"
+    reached = await c.get(base, headers=me, params={"path": "inbound/missing.txt"})
+    assert reached.status_code != 403, reached.text
+    for path, params in (
+        (base, {"path": "SOUL.md"}),
+        (base, {"path": "inbound/../SOUL.md"}),
+        (f"/api/agents/{theirs}/workspace/download", {"path": "inbound/a.txt"}),
+        (f"/api/agents/{mine}/workspace/file", {"path": "inbound/a.txt"}),
+    ):
+        refused = await c.get(path, headers=me, params=params)
+        assert refused.status_code == 403, (path, params, refused.text)
