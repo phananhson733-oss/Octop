@@ -167,7 +167,7 @@ async def test_used_up_plan_answers_with_the_first_fallback_and_is_remembered(
 
     assert reply.content == "from gpt-6.2-sol"
     assert backend.models == ["gpt-6.2-sol", "gpt-6.2-sol"]  # Codex, then Zhizhen
-    assert models.refs == [_GATEWAY_REF]
+    assert models.refs[0] == _GATEWAY_REF
 
     # Later calls (another model instance, e.g. memory's) skip Codex until the reset.
     backend.calls.clear()
@@ -361,3 +361,81 @@ async def test_connection_test_model_reaches_codex(
         await probe.ainvoke([HumanMessage(content="ping")])
 
     assert models.refs == []
+
+
+def _text_only(name: str) -> ChatOpenAI:
+    model = ChatOpenAI(model=name, api_key="k", base_url="http://fallback/v1")
+    object.__setattr__(model, "_harness_supported_input", {"text"})
+    return model
+
+
+async def test_a_call_with_images_tries_vision_fallbacks_first(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Knowledge-base OCR: a text-only fallback gets the image stripped and misses the page.
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    models = _Models(**{"DeepSeek/deepseek-v4-flash": _text_only("deepseek-v4-flash")})
+    _install(monkeypatch, _quota(100), models, refs=("DeepSeek/deepseek-v4-flash", _GATEWAY_REF))
+    page = HumanMessage(
+        content=[
+            {"type": "text", "text": "read this page"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]
+    )
+
+    reply = await _codex().ainvoke([page])
+
+    assert reply.content == "from gpt-6.2-sol"
+
+
+async def test_a_text_call_keeps_the_configured_order(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    models = _Models(**{"DeepSeek/deepseek-v4-flash": _text_only("deepseek-v4-flash")})
+    _install(monkeypatch, _quota(100), models, refs=("DeepSeek/deepseek-v4-flash", _GATEWAY_REF))
+
+    reply = await _codex().ainvoke([HumanMessage(content="hi")])
+
+    assert reply.content == "from deepseek-v4-flash"
+
+
+async def test_a_fallback_that_only_sends_a_finish_reason_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Chat Completions fallbacks put finish_reason on the chunk's generation_info.
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    calls: list[str] = []
+
+    async def astream(model: ChatOpenAI, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        calls.append(model.model_name)
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(content=""), generation_info={"finish_reason": "stop"}
+        )
+
+    monkeypatch.setattr(ChatOpenAI, "_astream", astream)
+    _install(monkeypatch, _quota(100))
+
+    await _codex().ainvoke([HumanMessage(content="hi")])
+
+    assert calls == ["gpt-6.2-sol"]
+
+
+def test_only_the_connection_test_turns_the_fallback_off() -> None:
+    from types import SimpleNamespace
+
+    from octop.infra.agents.providers.probe import build_probe_chat_model
+
+    row = SimpleNamespace(
+        name="openai-codex",
+        kind="openai",
+        base_url=CODEX_BASE_URL,
+        api_key="t",
+        extra_json=None,
+        get_models=lambda: [{"id": "gpt-6.2-sol"}],
+    )
+
+    # OCR, graph extraction and memory review build models this way and keep the fallback
+    assert build_probe_chat_model(row, model_id="gpt-6.2-sol").quota_fallback is True
+    probe = build_probe_chat_model(row, model_id="gpt-6.2-sol", quota_fallback=False)
+    assert probe.quota_fallback is False

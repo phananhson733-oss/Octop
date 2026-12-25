@@ -25,7 +25,7 @@ from langchain_openai import ChatOpenAI
 from octop_harness.llm.factory import _sanitize_input_messages
 from pydantic import Field
 
-from octop.infra.agents.middleware.blocked_image_retry import is_failed_stream
+from octop.infra.agents.middleware.blocked_image_retry import _FINISH_KEYS, is_failed_stream
 from octop.infra.agents.providers.codex_apply import CODEX_PROVIDER_NAME
 from octop.infra.agents.providers.codex_oauth import CODEX_BASE_URL, get_valid_access_token
 from octop.infra.agents.providers.codex_quota import CodexQuotaFallback, portable
@@ -125,7 +125,7 @@ class CodexChatOpenAI(ChatOpenAI):
                 if held.open or not fallback.confirm_used_up():
                     yield from held.flush()
                     return
-        for model, is_last in _fallback_models(fallback):
+        for model, is_last in _fallback_models(fallback, messages):
             held = _Held()
             try:
                 for chunk in model._stream(_portable(messages), stop, run_manager, **kwargs):
@@ -170,7 +170,7 @@ class CodexChatOpenAI(ChatOpenAI):
                     for out in held.flush():
                         yield out
                     return
-        for model, is_last in _fallback_models(fallback):
+        for model, is_last in _fallback_models(fallback, messages):
             held = _Held()
             try:
                 async for chunk in model._astream(_portable(messages), stop, run_manager, **kwargs):
@@ -202,7 +202,9 @@ class _Held:
             return [chunk]
         self._chunks.append(chunk)
         self._message = chunk.message if self._message is None else self._message + chunk.message
-        if is_failed_stream(self._message):
+        # Chat Completions puts ``finish_reason`` on the chunk, not on the message
+        info = chunk.generation_info or {}
+        if is_failed_stream(self._message) and not any(info.get(key) for key in _FINISH_KEYS):
             return []
         self.open = True
         return self.flush()
@@ -220,29 +222,49 @@ def _portable(messages: list[BaseMessage]) -> list[BaseMessage]:
     return [portable(m) for m in messages]
 
 
-def _fallback_models(fallback: CodexQuotaFallback) -> Iterator[tuple[ChatOpenAI, bool]]:
-    """``(model, is last)`` per usable fallback in order; each is built when reached.
+def _has_image(messages: list[BaseMessage]) -> bool:
+    return any(
+        isinstance(block, dict) and block.get("type") in _IMAGE_BLOCKS
+        for message in messages
+        if isinstance(message.content, list)
+        for block in message.content
+    )
+
+
+_IMAGE_BLOCKS = ("image", "image_url", "input_image")
+
+
+def _fallback_models(
+    fallback: CodexQuotaFallback, messages: list[BaseMessage]
+) -> Iterator[tuple[ChatOpenAI, bool]]:
+    """``(model, is last)`` per usable fallback, in the configured order.
 
     The call's arguments (bound tools, reasoning settings) are passed on as they are, so only
-    other OpenAI-protocol models qualify; Codex models would come straight back here.
+    other OpenAI-protocol models qualify; Codex models would come straight back here. When the
+    call has images, models that take image input go first: a text-only one gets the images
+    stripped and answers without them (knowledge-base OCR would skip the page).
     """
-    last = len(fallback.fallback_refs) - 1
-    for index, ref in enumerate(fallback.fallback_refs):
+    usable: list[ChatOpenAI] = []
+    text_only: list[ChatOpenAI] = []
+    error: Exception | None = None
+    images = _has_image(messages)
+    for ref in fallback.fallback_refs:
         try:
             model = fallback.build_model(ref)
-        except Exception:
-            if index == last:
-                raise
-            logger.warning(
-                "CodexQuotaFallback: cannot build %s; trying the next", ref, exc_info=True
-            )
+        except Exception as exc:
+            error = exc
+            logger.warning("CodexQuotaFallback: cannot build %s; skipped", ref, exc_info=True)
             continue
         if isinstance(model, CodexChatOpenAI) or not isinstance(model, ChatOpenAI):
-            if index == last:
-                raise RuntimeError(f"Codex fallback {ref!r} is not an OpenAI-protocol model")
             logger.warning("CodexQuotaFallback: %s is not an OpenAI-protocol model; skipped", ref)
             continue
-        yield model, index == last
+        supported = getattr(model, "_harness_supported_input", None) or {"text", "image"}
+        (usable if not images or "image" in supported else text_only).append(model)
+    ordered = usable + text_only
+    if not ordered:
+        raise error or RuntimeError("no Codex fallback is an OpenAI-protocol model")
+    for index, model in enumerate(ordered):
+        yield model, index == len(ordered) - 1
 
 
 def _login_api_key(provider: Any) -> str | Callable[[], str]:

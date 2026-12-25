@@ -51,8 +51,13 @@ def build_probe_chat_model(
     model_id: str | None = None,
     api_mode: str | None = None,
     api_fallback: str | None = None,
+    quota_fallback: bool = True,
 ) -> Any:
-    """Construct a chat model from a provider row for probing."""
+    """Construct a chat model from a provider row for probing.
+
+    ``quota_fallback=False`` keeps a Codex model on Codex while its allowance is used up (the
+    connection test); OCR, graph extraction and memory review keep the fallback.
+    """
     from octop_harness.config import ModelConfig, ProviderConfig
     from octop_harness.llm.factory import build_chat_model
 
@@ -74,14 +79,13 @@ def build_probe_chat_model(
     model_data.setdefault("name", mid)
     if is_codex_base_url(base_url):
         # GGwork Codex device-code login: same client as real chats, so the
-        # connection test means the same thing; without the quota fallback, so a used-up
-        # allowance fails the test instead of passing on another model's answer
+        # connection test means the same thing
         return build_codex_chat_model(
             model_id=mid,
             base_url=base_url,
             api_key=row.api_key or "",
             headers=headers,
-            quota_fallback=False,
+            quota_fallback=quota_fallback,
         )
     if api_mode is not None:
         model_data["api_mode"] = api_mode
@@ -313,11 +317,14 @@ async def probe_provider_row(
         return await _probe_embedding_endpoint(row, model_id=mid, locale=locale)
     started = time.perf_counter()
     try:
+        # Without the quota fallback: a used-up allowance must fail the test, not pass on
+        # another model's answer
         chat = build_probe_chat_model(
             row,
             model_id=mid,
             api_mode=api_mode,
             api_fallback=api_fallback,
+            quota_fallback=False,
         )
         result = await asyncio.wait_for(chat.ainvoke("ping"), timeout=30.0)
     except Exception as exc:
