@@ -42,6 +42,7 @@ import { useServerTimezone } from "../../../hooks/useServerTimezone";
 import { formatServerIsoDateTime } from "../../../utils/formatMessageTime";
 import { apiErrorMessage } from "../../../utils/apiError";
 import { AnalyticsCard } from "./AnalyticsCard";
+import { useSeoReadOnly } from "./useSeoReadOnly";
 import styles from "./index.module.less";
 
 const { Text, Paragraph } = Typography;
@@ -118,6 +119,8 @@ export function SearchPerformancePanel({ projectId }: { projectId: string }) {
   const timeZone = useServerTimezone();
   // Google accounts belong to the admin; other accounts with SEO access only use them.
   const isAdmin = useCurrentUser()?.role === "admin";
+  // Read-only accounts use a bound property but never list or bind one.
+  const readOnly = useSeoReadOnly();
   const [query, setQuery] = useSearchParams();
   const location = useLocation();
   const [google, setGoogle] = useState<GoogleStatus>();
@@ -181,7 +184,7 @@ export function SearchPerformancePanel({ projectId }: { projectId: string }) {
 
   const accountCount = google?.accounts.length ?? 0;
   useEffect(() => {
-    if (connection !== null || !accountCount) return;
+    if (readOnly || connection !== null || !accountCount) return;
     let active = true;
     setLoading("sites");
     seoApi
@@ -198,7 +201,7 @@ export function SearchPerformancePanel({ projectId }: { projectId: string }) {
     return () => {
       active = false;
     };
-  }, [accountCount, connection, projectId, t]);
+  }, [accountCount, connection, projectId, readOnly, t]);
 
   useEffect(() => {
     if (!connection) return;
@@ -423,7 +426,7 @@ export function SearchPerformancePanel({ projectId }: { projectId: string }) {
     </Card>
   );
 
-  const binder = connection === null && accountCount > 0 && (
+  const binder = !readOnly && connection === null && accountCount > 0 && (
     <Card size="small" title={t("seo.gscProperty")}>
       <div className={styles.stack}>
         {sites?.map(
@@ -517,11 +520,13 @@ export function SearchPerformancePanel({ projectId }: { projectId: string }) {
                 email: connection.email ?? connection.grant_id,
               })}
             </Text>
-            <Popconfirm title={t("seo.gscUnbindConfirm")} onConfirm={unbind}>
-              <Button size="small" loading={busy === "unbind"}>
-                {t("seo.gscUnbind")}
-              </Button>
-            </Popconfirm>
+            {!readOnly && (
+              <Popconfirm title={t("seo.gscUnbindConfirm")} onConfirm={unbind}>
+                <Button size="small" loading={busy === "unbind"}>
+                  {t("seo.gscUnbind")}
+                </Button>
+              </Popconfirm>
+            )}
           </div>
           <div className={styles.toolbar}>
             <Select

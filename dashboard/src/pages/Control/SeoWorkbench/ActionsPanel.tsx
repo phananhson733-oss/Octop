@@ -20,6 +20,7 @@ import {
 import { apiErrorMessage } from "../../../utils/apiError";
 import { useServerTimezone } from "../../../hooks/useServerTimezone";
 import { formatServerIsoDateTime } from "../../../utils/formatMessageTime";
+import { useSeoReadOnly } from "./useSeoReadOnly";
 import styles from "./index.module.less";
 
 export function ActionsPanel({
@@ -31,6 +32,7 @@ export function ActionsPanel({
 }) {
   const { t, i18n } = useTranslation();
   const zone = useServerTimezone();
+  const readOnly = useSeoReadOnly();
   const [rows, setRows] = useState<SeoAction[]>();
   const [audits, setAudits] = useState<SeoAudit[]>([]);
   const [auditId, setAuditId] = useState<string>();
@@ -103,22 +105,25 @@ export function ActionsPanel({
       <div className={styles.stack}>
         {error && <Alert type="error" showIcon message={error} />}
         <div className={styles.toolbar}>
-          <Select
-            className={styles.projectSelect}
-            aria-label={t("seo.actions.chooseAudit")}
-            placeholder={t("seo.actions.chooseAudit")}
-            value={auditId}
-            onChange={setAuditId}
-            options={audits
-              .filter((a) => a.status === "completed")
-              .map((a) => ({
-                value: a.audit_id,
-                label: `${formatServerIsoDateTime(
-                  a.completed_at ?? a.created_at,
-                  zone,
-                )} · ${a.requested_url}`,
-              }))}
-          />
+          {/* The audit is only picked to verify an action. */}
+          {!readOnly && (
+            <Select
+              className={styles.projectSelect}
+              aria-label={t("seo.actions.chooseAudit")}
+              placeholder={t("seo.actions.chooseAudit")}
+              value={auditId}
+              onChange={setAuditId}
+              options={audits
+                .filter((a) => a.status === "completed")
+                .map((a) => ({
+                  value: a.audit_id,
+                  label: `${formatServerIsoDateTime(
+                    a.completed_at ?? a.created_at,
+                    zone,
+                  )} · ${a.requested_url}`,
+                }))}
+            />
+          )}
           <Button onClick={() => setRevision((n) => n + 1)}>
             {t("seo.actions.refresh")}
           </Button>
@@ -180,47 +185,51 @@ export function ActionsPanel({
               title: t("seo.actions.progress"),
               render: (_, row) => (
                 <Space direction="vertical">
-                  <Input.TextArea
-                    aria-label={t("seo.actions.note")}
-                    placeholder={t("seo.actions.note")}
-                    maxLength={4000}
-                    value={notes[row.action_id] ?? ""}
-                    onChange={(e) =>
-                      setNotes((n) => ({
-                        ...n,
-                        [row.action_id]: e.target.value,
-                      }))
-                    }
-                  />
+                  {!readOnly && (
+                    <Input.TextArea
+                      aria-label={t("seo.actions.note")}
+                      placeholder={t("seo.actions.note")}
+                      maxLength={4000}
+                      value={notes[row.action_id] ?? ""}
+                      onChange={(e) =>
+                        setNotes((n) => ({
+                          ...n,
+                          [row.action_id]: e.target.value,
+                        }))
+                      }
+                    />
+                  )}
                   {row.implementation && (
                     <Typography.Text>{row.implementation.note}</Typography.Text>
                   )}
-                  <Space wrap>
-                    <Button
-                      disabled={!!busy}
-                      onClick={() => void update(row, "in_progress")}
-                    >
-                      {t("seo.actions.start")}
-                    </Button>
-                    <Button
-                      disabled={!!busy}
-                      onClick={() => void update(row, "implemented")}
-                    >
-                      {t("seo.actions.implemented")}
-                    </Button>
-                    <Button
-                      disabled={!!busy || !row.implementation}
-                      onClick={() => void update(row, "verify")}
-                    >
-                      {t("seo.actions.verify")}
-                    </Button>
-                    <Button
-                      disabled={!!busy}
-                      onClick={() => void update(row, "open")}
-                    >
-                      {t("seo.actions.reopen")}
-                    </Button>
-                  </Space>
+                  {!readOnly && (
+                    <Space wrap>
+                      <Button
+                        disabled={!!busy}
+                        onClick={() => void update(row, "in_progress")}
+                      >
+                        {t("seo.actions.start")}
+                      </Button>
+                      <Button
+                        disabled={!!busy}
+                        onClick={() => void update(row, "implemented")}
+                      >
+                        {t("seo.actions.implemented")}
+                      </Button>
+                      <Button
+                        disabled={!!busy || !row.implementation}
+                        onClick={() => void update(row, "verify")}
+                      >
+                        {t("seo.actions.verify")}
+                      </Button>
+                      <Button
+                        disabled={!!busy}
+                        onClick={() => void update(row, "open")}
+                      >
+                        {t("seo.actions.reopen")}
+                      </Button>
+                    </Space>
+                  )}
                 </Space>
               ),
             },

@@ -25,7 +25,7 @@ from octop.api.deps import (
     maybe_sliding_renew_token,
     resolve_user_from_token_async,
 )
-from octop.api.middleware.api_scope import WebSocketScopeGuard, forbidden, scope_allows, scope_of
+from octop.api.middleware.api_scope import WebSocketScopeGuard, request_scope
 from octop.infra.errors import OctopError
 from octop.infra.utils.locale import resolve_request_locale
 
@@ -68,12 +68,8 @@ def install(app: Any, server: Any) -> None:
                 server, raw, method=request.method, path=path
             )
             scope = await asyncio.get_running_loop().run_in_executor(
-                None, scope_of, server, request.state.octop_user
+                None, request_scope, server, request.state.octop_user, request.method, path
             )
-            if scope is not None and not scope_allows(
-                scope, request.method, path, request.state.octop_user.id
-            ):
-                raise forbidden()
             request.state.octop_api_scope = scope
         except OctopError as exc:
             # Middleware returns directly (skips FastAPI exception handlers).

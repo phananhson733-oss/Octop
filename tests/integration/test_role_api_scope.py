@@ -323,15 +323,15 @@ async def test_traffic_waits_for_a_recheck_in_progress(monkeypatch):
     seen: list[dict[str, Any]] = []
 
     async def app(_scope: dict[str, Any], receive: Any, send: Any) -> None:
-        real = guard._any_scoped
+        real = guard._any_refused
 
-        async def slow(users: list[Any]) -> bool:
+        async def slow(users: list[Any], path: str) -> bool:
             checking.set()
             await release.wait()
             scoped.add("good")  # the account was moved while the check ran
-            return await real(users)
+            return await real(users, path)
 
-        monkeypatch.setattr(guard, "_any_scoped", slow)
+        monkeypatch.setattr(guard, "_any_refused", slow)
         await asyncio.sleep(0.06)
         writer = asyncio.create_task(send({"type": "websocket.send", "text": "out"}))
         await checking.wait()

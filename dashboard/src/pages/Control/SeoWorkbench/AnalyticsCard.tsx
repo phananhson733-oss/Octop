@@ -25,6 +25,7 @@ import {
   type Ga4Overview,
 } from "../../../api/modules/seo";
 import { apiErrorMessage } from "../../../utils/apiError";
+import { useSeoReadOnly } from "./useSeoReadOnly";
 import styles from "./index.module.less";
 
 const { Text } = Typography;
@@ -72,6 +73,8 @@ export function AnalyticsCard({
   version: number;
 }) {
   const { t } = useTranslation();
+  // Read-only accounts use a bound property but never list or bind one.
+  const readOnly = useSeoReadOnly();
   const [connection, setConnection] = useState<Ga4Connection | null>();
   const [accounts, setAccounts] = useState<Ga4AccountProperties[]>();
   const [choice, setChoice] = useState<string>();
@@ -98,7 +101,7 @@ export function AnalyticsCard({
   }, [projectId, t, version]);
 
   useEffect(() => {
-    if (connection !== null || !accountCount) return;
+    if (readOnly || connection !== null || !accountCount) return;
     let active = true;
     setBusy("properties");
     seoApi
@@ -115,7 +118,7 @@ export function AnalyticsCard({
     return () => {
       active = false;
     };
-  }, [accountCount, connection, projectId, t]);
+  }, [accountCount, connection, projectId, readOnly, t]);
 
   useEffect(() => {
     if (!connection) return;
@@ -168,6 +171,7 @@ export function AnalyticsCard({
 
   if (!accountCount) return null;
   if (connection === undefined && !error) return <Card loading size="small" />;
+  if (readOnly && connection === null && !error) return null;
 
   const picker = connection === null && (
     <div className={styles.stack}>
@@ -228,11 +232,13 @@ export function AnalyticsCard({
             email: connection.email ?? connection.grant_id,
           })}
         </Text>
-        <Popconfirm title={t("seo.ga4UnbindConfirm")} onConfirm={unbind}>
-          <Button size="small" loading={busy === "unbind"}>
-            {t("seo.gscUnbind")}
-          </Button>
-        </Popconfirm>
+        {!readOnly && (
+          <Popconfirm title={t("seo.ga4UnbindConfirm")} onConfirm={unbind}>
+            <Button size="small" loading={busy === "unbind"}>
+              {t("seo.gscUnbind")}
+            </Button>
+          </Popconfirm>
+        )}
         <Segmented
           size="small"
           value={trend}

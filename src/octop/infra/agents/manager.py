@@ -4616,9 +4616,23 @@ class AgentManager:
             registered_plugin_tools=registered,
             global_plugins=global_plugins,
         )
-        if is_team_agent(self.get_row(agent_id)):
+        row = self.get_row(agent_id)
+        if row is not None:
+            disabled |= self._scoped_tools_disabled(row, registered)
+        if is_team_agent(row):
             disabled = set(host_tools_disabled(disabled))
         self.sync_tools_disabled(agent_id, disabled)
+
+    def _scoped_tools_disabled(self, row: AgentRow, registered: list[tuple[str, str]]) -> set[str]:
+        """Tools an agent of an ``api_scope`` account never gets: see ``SCOPED_TOOLS_DISABLED``.
+
+        Plugin tools go too: plugins read internal data meant for staff.
+        """
+        from octop.infra.users.api_scope import SCOPED_TOOLS_DISABLED, user_id_is_scoped
+
+        if not user_id_is_scoped(self._repos, row.user_id):
+            return set()
+        return set(SCOPED_TOOLS_DISABLED) | {name for _plugin, name in registered}
 
     # ------------------------------------------------------------------
     # Internal — validation
@@ -4876,6 +4890,14 @@ class AgentManager:
             if allowed and persisted_workspace_within_root(cfg, allowed):
                 try:
                     backend_spec = clamp_backend_to_workspace_root(backend_spec, allowed)
+                except ValueError as exc:
+                    raise OctopError(ErrorCode.WORKSPACE_ROOT_RESTRICTED, str(exc)) from exc
+            from octop.infra.users.api_scope import user_id_is_scoped
+
+            # A scoped account's local backend never reaches past its own workspace.
+            if user_id_is_scoped(self._repos, row.user_id):
+                try:
+                    backend_spec = clamp_backend_to_workspace_root(backend_spec, str(workspace_dir))
                 except ValueError as exc:
                     raise OctopError(ErrorCode.WORKSPACE_ROOT_RESTRICTED, str(exc)) from exc
         if backend_spec is None:
@@ -5753,9 +5775,20 @@ class AgentManager:
             # An admin's expert bound to a project, or an seo-permission account's copy of
             # it; an owner who loses admin or the permission loses the tools.
             if seo_project_for_agent(self._repos, row) is not None:
+                from octop.infra.users.resource_policy import (  # noqa: PLC0415
+                    role_seo_read_only,
+                )
+
                 seo_service = SeoService(self._repos)
+                seo_owner = self._repos.user_repo.get(row.user_id)
                 merged_tools.extend(
-                    build_seo_tools(seo_service, row.agent_id, self._repos.thread_repo)
+                    build_seo_tools(
+                        seo_service,
+                        row.agent_id,
+                        self._repos.thread_repo,
+                        read_only=seo_owner is None
+                        or role_seo_read_only(self._repos.db, str(seo_owner.role)),
+                    )
                 )
         # agent_list / ask_agent: PeerAgentMiddleware (team_enabled=True), not config.tools.
 
@@ -5924,6 +5957,7 @@ class AgentManager:
                 registered_plugin_tools=registered,
                 global_plugins=global_plugins,
             )
+            disabled |= self._scoped_tools_disabled(row, registered)
             if team_host:
                 disabled = set(host_tools_disabled(disabled))
             harness_cfg.tools_disabled = frozenset(disabled)

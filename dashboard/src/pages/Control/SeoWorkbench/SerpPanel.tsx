@@ -22,6 +22,7 @@ import { formatServerIsoDateTime } from "../../../utils/formatMessageTime";
 import { apiErrorMessage } from "../../../utils/apiError";
 import { attemptKey } from "./attemptKey";
 import { AskExpertButton } from "./AskExpert";
+import { useSeoReadOnly } from "./useSeoReadOnly";
 import styles from "./index.module.less";
 
 const { Text } = Typography;
@@ -54,6 +55,7 @@ export function SerpPanel({
 }) {
   const { t } = useTranslation();
   const timeZone = useServerTimezone();
+  const readOnly = useSeoReadOnly();
   const [device, setDevice] = useState<SerpSummary["device"]>("desktop");
   const [serp, setSerp] = useState<SerpSnapshot>();
   const [loading, setLoading] = useState(true);
@@ -155,8 +157,8 @@ export function SerpPanel({
           {t("seo.serpShowAll")}
         </Checkbox>
         {/* Within 12 hours the server answers a repeat from its saved copy for free. */}
-        {!loading && buyButton(20)}
-        {!loading && buyButton(100)}
+        {!loading && !readOnly && buyButton(20)}
+        {!loading && !readOnly && buyButton(100)}
       </div>
       {serp && (
         <Space wrap>

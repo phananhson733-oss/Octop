@@ -227,4 +227,73 @@ describe("<RolesPanel /> expert policies", () => {
       value: "workbench",
     });
   });
+
+  it("round-trips the SEO read-only policy through its switch", async () => {
+    const user = userEvent.setup();
+    render(<RolesPanel />);
+    const row = (await screen.findByText("选剧角色")).closest("tr");
+    await user.click(
+      within(row as HTMLElement).getByRole("button", { name: "common.edit" }),
+    );
+    const field = (
+      await screen.findByText("adminUsers.roleSeoReadOnly")
+    ).closest(".ant-form-item");
+    const toggle = within(field as HTMLElement).getByRole("switch");
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: "common.save" }));
+    await waitFor(() =>
+      expect(stable.request).toHaveBeenCalledWith(
+        "/users/roles/01ROLE",
+        expect.objectContaining({ method: "PATCH" }),
+      ),
+    );
+    const patch = stable.request.mock.calls.find(
+      ([path]) => path === "/users/roles/01ROLE",
+    );
+    expect(JSON.parse(patch?.[1].body).policies).toContainEqual({
+      name: "seo_access",
+      value: "read_only",
+    });
+  });
+
+  it("shows a stored SEO read-only policy as on and drops it when turned off", async () => {
+    const readOnlyRole: UserRole = {
+      ...pickRole,
+      policies: [
+        ...pickRole.policies,
+        { name: "seo_access", value: "read_only" },
+      ],
+    };
+    const fallback = stable.request.getMockImplementation();
+    stable.request.mockImplementation(async (path: string, init?: unknown) =>
+      path === "/users/roles" ? [readOnlyRole] : fallback?.(path, init),
+    );
+    const user = userEvent.setup();
+    render(<RolesPanel />);
+    const row = (await screen.findByText("选剧角色")).closest("tr");
+    await user.click(
+      within(row as HTMLElement).getByRole("button", { name: "common.edit" }),
+    );
+    const field = (
+      await screen.findByText("adminUsers.roleSeoReadOnly")
+    ).closest(".ant-form-item");
+    const toggle = within(field as HTMLElement).getByRole("switch");
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: "common.save" }));
+    await waitFor(() =>
+      expect(stable.request).toHaveBeenCalledWith(
+        "/users/roles/01ROLE",
+        expect.objectContaining({ method: "PATCH" }),
+      ),
+    );
+    const patch = stable.request.mock.calls.find(
+      ([path]) => path === "/users/roles/01ROLE",
+    );
+    const policies = JSON.parse(patch?.[1].body).policies as {
+      name: string;
+    }[];
+    expect(policies.some((p) => p.name === "seo_access")).toBe(false);
+  });
 });

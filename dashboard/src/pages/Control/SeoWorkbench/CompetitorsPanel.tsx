@@ -47,6 +47,7 @@ import { apiErrorMessage } from "../../../utils/apiError";
 import { attemptKey } from "./attemptKey";
 import { safeHttpUrl } from "./SerpPanel";
 import { AskExpertButton } from "./AskExpert";
+import { useSeoReadOnly } from "./useSeoReadOnly";
 import styles from "./index.module.less";
 
 const { Text } = Typography;
@@ -271,6 +272,9 @@ export function BuyButton({
   description?: string;
 }) {
   const { t } = useTranslation();
+  const readOnly = useSeoReadOnly();
+  // A read-only account cannot buy data; the server refuses it too.
+  if (readOnly) return null;
   return (
     <Popconfirm
       title={label}
@@ -929,6 +933,7 @@ function SerpCompetitorsCard({
 }) {
   const { t } = useTranslation();
   const lookups = useLookups(projectId, "competitors", competitorLookups);
+  const readOnly = useSeoReadOnly();
   const [text, setText] = useState("");
   const [adding, setAdding] = useState("");
   const [error, setError] = useState("");
@@ -1076,7 +1081,7 @@ function SerpCompetitorsCard({
               width: 120,
               render: (_, row) => {
                 const host = hostOf(row.domain);
-                if (host === own || known.has(host)) return null;
+                if (readOnly || host === own || known.has(host)) return null;
                 return (
                   <Button
                     size="small"

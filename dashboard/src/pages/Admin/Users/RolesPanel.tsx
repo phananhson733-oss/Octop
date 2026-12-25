@@ -102,6 +102,8 @@ interface RoleFormValues extends PolicyFormValues {
   default_published_experts?: string[];
   /** New accounts skip the general assistant. */
   no_default_assistant?: boolean;
+  /** Accounts can view the SEO workbench but not buy data or edit it. */
+  seo_read_only?: boolean;
   /** provider/model pinned on the experts the role installs. */
   default_model?: string;
 }
@@ -154,6 +156,9 @@ function rolePolicies(
   }
   if (values.no_default_assistant) {
     policies.push({ name: "default_assistant", value: "off" });
+  }
+  if (values.seo_read_only) {
+    policies.push({ name: "seo_access", value: "read_only" });
   }
   if (values.default_model?.trim()) {
     policies.push({
@@ -458,6 +463,7 @@ export default function RolesPanel() {
           hidden_expert_tabs: [],
           default_published_experts: [],
           no_default_assistant: false,
+          seo_read_only: false,
           default_model: "",
           limit_allowed_backend_types: false,
           default_backend_type: undefined,
@@ -491,6 +497,9 @@ export default function RolesPanel() {
           default_published_experts: editor.default_published_experts ?? [],
           no_default_assistant: editor.policies.some(
             (p) => p.name === "default_assistant" && p.value === "off",
+          ),
+          seo_read_only: editor.policies.some(
+            (p) => p.name === "seo_access" && p.value === "read_only",
           ),
           default_model:
             editor.policies.find((p) => p.name === "default_model")?.value ??
@@ -1190,6 +1199,14 @@ export default function RolesPanel() {
                   name="no_default_assistant"
                   valuePropName="checked"
                   extra={t("adminUsers.roleNoDefaultAssistantHint")}
+                >
+                  <Switch />
+                </Form.Item>
+                <Form.Item
+                  label={t("adminUsers.roleSeoReadOnly")}
+                  name="seo_read_only"
+                  valuePropName="checked"
+                  extra={t("adminUsers.roleSeoReadOnlyHint")}
                 >
                   <Switch />
                 </Form.Item>

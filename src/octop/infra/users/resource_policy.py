@@ -41,6 +41,9 @@ POLICY_DEFAULT_PUBLISHED_EXPERT = "default_published_expert"
 POLICY_DEFAULT_ASSISTANT = "default_assistant"
 # Read from the role template when an expert is installed for an account. A ``provider/model`` ref.
 POLICY_DEFAULT_MODEL = "default_model"
+# Read from the role template on each request. "read_only" limits the SEO workbench.
+POLICY_SEO_ACCESS = "seo_access"
+SEO_ACCESS_READ_ONLY = "read_only"
 # Tabs of the Experts page a role can hide. "My experts" always stays.
 EXPERT_TAB_KEYS = frozenset({"teams", "library", "market"})
 POLICY_ALLOWED_BACKEND_TYPES = "allowed_backend_types"
@@ -190,6 +193,23 @@ def role_default_assistant_off(db: Any, user: Any) -> bool:
     if role is None:
         return False
     return active_policy_value(role.policy_value(POLICY_DEFAULT_ASSISTANT)) == "off"
+
+
+def role_seo_read_only(db: Any, role_id: str) -> bool:
+    """Whether the role template *role_id* makes the SEO workbench read-only.
+
+    A read-only account sees only the projects its experts work on, reads their data and
+    Google reports, and saves reports; it cannot buy data or change anything else. A role
+    that is gone counts as read-only. Admin is never limited.
+    """
+    from octop.infra.db.repos.user_roles import UserRoleRepo
+
+    role = UserRoleRepo(db).get(role_id)
+    if role is None:
+        return True
+    if role.is_admin:
+        return False
+    return active_policy_value(role.policy_value(POLICY_SEO_ACCESS)) == SEO_ACCESS_READ_ONLY
 
 
 def hidden_expert_tabs_of(raw: Any) -> list[str]:

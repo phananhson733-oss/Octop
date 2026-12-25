@@ -30,6 +30,7 @@ import { apiErrorMessage } from "../../../utils/apiError";
 import { attemptKey } from "./attemptKey";
 import { isServerUnreachable } from "./serverUnreachable";
 import { AskExpertButton } from "./AskExpert";
+import { useSeoReadOnly } from "./useSeoReadOnly";
 import styles from "./index.module.less";
 
 const { Text, Paragraph } = Typography;
@@ -72,6 +73,7 @@ export function AuditPanel({
 }) {
   const { t } = useTranslation();
   const timeZone = useServerTimezone();
+  const readOnly = useSeoReadOnly();
   const [audits, setAudits] = useState<SeoAudit[]>([]);
   const [auditId, setAuditId] = useState<string>();
   const [detail, setDetail] = useState<SeoAuditDetail>();
@@ -272,37 +274,39 @@ export function AuditPanel({
 
   return (
     <div className={styles.stack}>
-      <Card size="small" title={t("seo.auditNew")}>
-        <div className={styles.stack}>
-          <div className={styles.toolbar}>
-            <Input
-              aria-label={t("seo.auditStartUrl")}
-              className={styles.projectSelect}
-              value={startUrl}
-              onChange={(event) => setStartUrl(event.target.value)}
-              maxLength={2048}
-            />
-            <Select
-              aria-label={t("seo.auditMaxPages")}
-              value={maxPages}
-              onChange={setMaxPages}
-              options={[50, 100, 200].map((value) => ({
-                value,
-                label: t("seo.auditPagesOption", { count: value }),
-              }))}
-            />
-            <Button
-              type="primary"
-              loading={busy === "start"}
-              disabled={!!busy || !startUrl.trim() || !!busyAudit}
-              onClick={start}
-            >
-              {t("seo.auditStart")}
-            </Button>
+      {!readOnly && (
+        <Card size="small" title={t("seo.auditNew")}>
+          <div className={styles.stack}>
+            <div className={styles.toolbar}>
+              <Input
+                aria-label={t("seo.auditStartUrl")}
+                className={styles.projectSelect}
+                value={startUrl}
+                onChange={(event) => setStartUrl(event.target.value)}
+                maxLength={2048}
+              />
+              <Select
+                aria-label={t("seo.auditMaxPages")}
+                value={maxPages}
+                onChange={setMaxPages}
+                options={[50, 100, 200].map((value) => ({
+                  value,
+                  label: t("seo.auditPagesOption", { count: value }),
+                }))}
+              />
+              <Button
+                type="primary"
+                loading={busy === "start"}
+                disabled={!!busy || !startUrl.trim() || !!busyAudit}
+                onClick={start}
+              >
+                {t("seo.auditStart")}
+              </Button>
+            </div>
+            {busyAudit && <Text type="secondary">{t("seo.auditBusy")}</Text>}
           </div>
-          {busyAudit && <Text type="secondary">{t("seo.auditBusy")}</Text>}
-        </div>
-      </Card>
+        </Card>
+      )}
       {error && (
         <Alert
           type="error"
@@ -344,7 +348,7 @@ export function AuditPanel({
                   )} · ${audit.requested_url}`,
                 }))}
               />
-              {isActive(detail) && (
+              {!readOnly && isActive(detail) && (
                 <Button
                   loading={busy === "cancel"}
                   disabled={!!busy || detail?.cancel_requested}
@@ -353,15 +357,17 @@ export function AuditPanel({
                   {t("seo.auditCancel")}
                 </Button>
               )}
-              <Popconfirm
-                title={t("seo.auditDeleteConfirm")}
-                onConfirm={remove}
-                disabled={!auditId}
-              >
-                <Button danger disabled={!!busy || !auditId}>
-                  {t("seo.auditDelete")}
-                </Button>
-              </Popconfirm>
+              {!readOnly && (
+                <Popconfirm
+                  title={t("seo.auditDeleteConfirm")}
+                  onConfirm={remove}
+                  disabled={!auditId}
+                >
+                  <Button danger disabled={!!busy || !auditId}>
+                    {t("seo.auditDelete")}
+                  </Button>
+                </Popconfirm>
+              )}
               {detail && !isActive(detail) && (
                 <AskExpertButton
                   disabled={!!busy}
@@ -505,29 +511,38 @@ export function AuditPanel({
                                       dataIndex: "details",
                                       render: detailText,
                                     },
-                                    {
-                                      title: t("seo.actions.title"),
-                                      render: (_, issue) => (
-                                        <Button
-                                          disabled={
-                                            !!busy ||
-                                            running ||
-                                            tracked.has(
-                                              `${auditId}|${issue.issue_type}|${issue.page_url}`,
-                                            )
-                                          }
-                                          onClick={() => void track(issue)}
-                                        >
-                                          {t(
-                                            tracked.has(
-                                              `${auditId}|${issue.issue_type}|${issue.page_url}`,
-                                            )
-                                              ? "seo.actions.tracked"
-                                              : "seo.actions.track",
-                                          )}
-                                        </Button>
-                                      ),
-                                    },
+                                    ...(readOnly
+                                      ? []
+                                      : [
+                                          {
+                                            title: t("seo.actions.title"),
+                                            render: (
+                                              _: unknown,
+                                              issue: AuditIssue,
+                                            ) => (
+                                              <Button
+                                                disabled={
+                                                  !!busy ||
+                                                  running ||
+                                                  tracked.has(
+                                                    `${auditId}|${issue.issue_type}|${issue.page_url}`,
+                                                  )
+                                                }
+                                                onClick={() =>
+                                                  void track(issue)
+                                                }
+                                              >
+                                                {t(
+                                                  tracked.has(
+                                                    `${auditId}|${issue.issue_type}|${issue.page_url}`,
+                                                  )
+                                                    ? "seo.actions.tracked"
+                                                    : "seo.actions.track",
+                                                )}
+                                              </Button>
+                                            ),
+                                          },
+                                        ]),
                                   ]}
                                 />
                               </div>

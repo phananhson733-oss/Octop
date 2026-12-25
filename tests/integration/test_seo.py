@@ -1163,3 +1163,112 @@ async def test_audit_report_and_real_rule_recheck(env_with_agent, monkeypatch):
 
     schema = build_app(server).openapi()
     assert "/api/seo/projects/{project_id}/report-contexts" in schema["paths"]
+
+
+async def test_read_only_role_reads_its_project_and_buys_nothing(env_with_agent, monkeypatch):
+    import octop.infra.seo.service as module
+
+    client, server, auth, agent_id = env_with_agent
+    calls = []
+
+    def supplier(request):
+        calls.append(request)
+        return httpx.Response(500)
+
+    monkeypatch.setattr(
+        module,
+        "DataForSeoClient",
+        functools.partial(DataForSeoClient, transport=httpx.MockTransport(supplier)),
+    )
+    other_agent = await create_agent(client, auth, name="other-seo")
+    repos = server.services.repos
+    repos.agent_repo.update_config(agent_id, published_expert_id="tpl-site")
+    shown = await client.post(
+        "/api/seo/projects",
+        headers=auth,
+        json={"name": "Site", "domain": "example.com", "agent_id": agent_id},
+    )
+    hidden = await client.post(
+        "/api/seo/projects",
+        headers=auth,
+        json={"name": "Other", "domain": "example.org", "agent_id": other_agent},
+    )
+    await client.put(
+        "/api/seo/provider", headers=auth, json={"login": "fixture", "password": "secret"}
+    )
+
+    bad = await client.post(
+        "/api/users/roles",
+        headers=auth,
+        json={
+            "user_role_name": "Bad SEO",
+            "permissions": ["seo"],
+            "policies": [{"name": "seo_access", "value": "write"}],
+        },
+    )
+    assert bad.status_code == 400, bad.text
+    role = await client.post(
+        "/api/users/roles",
+        headers=auth,
+        json={
+            "user_role_name": "Site consultant",
+            "permissions": ["seo"],
+            "policies": [{"name": "seo_access", "value": "read_only"}],
+        },
+    )
+    assert role.status_code == 201, role.text
+    member = await create_user(
+        client, auth, username="consultant", role=role.json()["user_role_id"], permissions=["seo"]
+    )
+    me = (await client.get("/api/auth/me", headers=member)).json()
+    assert me["seo_read_only"] is True
+    assert (await client.get("/api/auth/me", headers=auth)).json()["seo_read_only"] is False
+
+    # Without an expert of the project the account sees no project at all.
+    assert (await client.get("/api/seo/projects", headers=member)).json() == []
+    member_id = next(u.id for u in repos.user_repo.list() if u.username == "consultant")
+    repos.agent_repo.create(
+        agent_id="consultant-seo",
+        user_id=member_id,
+        name="Site",
+        published_expert_id="tpl-site",
+    )
+    listed = (await client.get("/api/seo/projects", headers=member)).json()
+    assert [p["project_id"] for p in listed] == [shown.json()["project_id"]]
+    assert listed[0]["chat_agent_id"] == "consultant-seo"
+
+    base = f"/api/seo/projects/{shown.json()['project_id']}"
+    other = f"/api/seo/projects/{hidden.json()['project_id']}"
+    assert (await client.get(base + "/keywords", headers=member)).status_code == 200
+    assert (await client.get(base + "/context", headers=member)).status_code == 200
+    assert (await client.get(other + "/keywords", headers=member)).status_code == 404
+
+    # Google queries and saving a report get past the guard (they fail later on their own).
+    for path in ["/gsc/report", "/ga4/overview", "/reports", "/report-contexts"]:
+        response = await client.post(base + path, headers=member, json={})
+        assert response.status_code != 403, (path, response.text)
+
+    refused = [
+        ("post", base + "/research", {"keywords": ["x"], "mode": "ideas", "confirm_paid": True}),
+        ("post", base + "/serps", {"keyword": "x"}),
+        ("post", base + "/proposals/confirm", {"purchase": {}, "signature": "x"}),
+        ("patch", base + "/context", {"updates": []}),
+        ("post", base + "/keywords", {"run_id": "x", "keywords": ["x"]}),
+        ("post", base + "/audits", {}),
+        ("post", base + "/actions", {}),
+        ("put", base + "/gsc", {"site_url": "sc-domain:example.org"}),
+        ("delete", base + "/ga4", None),
+        ("get", base + "/gsc/sites", None),
+        ("get", base + "/ga4/properties", None),
+        ("post", base + "/rank-trackers", {}),
+        ("post", base + "/ai-visibility/checks", {}),
+    ]
+    for method, path, body in refused:
+        kwargs = {"headers": member} | ({"json": body} if body is not None else {})
+        response = await getattr(client, method)(path, **kwargs)
+        assert response.status_code == 403, (method, path, response.text)
+    assert (await client.get(other + "/context", headers=member)).status_code == 404
+    assert (await client.post(other + "/gsc/report", headers=member, json={})).status_code == 404
+    assert calls == []
+    # The admin is not limited.
+    assert (await client.get(base + "/gsc/sites", headers=auth)).status_code != 403
