@@ -4,7 +4,8 @@ Agents on the ChatGPT login (``openai-codex/...``) stop working when the plan's 
 allowance runs out: the backend answers 429 until the window resets (or fails the stream, which
 reaches here as an empty reply). On either from a Codex model, read the allowance from the usage
 endpoint. When the plan is used up, remember it until
-the reset time and send this and every later call to the configured fallback model; one login
+the reset time and send this and every later call to the configured fallback models, tried in
+order (each failure moves to the next; the last one's error is raised); one login
 serves every agent on the instance, so the state is shared, per ChatGPT account. A 429 while
 allowance remains is raised again for the outer retry. If the allowance cannot be read, only this
 call falls back.
@@ -17,9 +18,10 @@ else: octop-harness strips image blocks for models whose provider row does not l
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from typing import Any
 
 import httpx
@@ -97,27 +99,64 @@ def _portable[M: BaseMessage](message: M) -> M:
 
 
 class CodexQuotaFallbackMiddleware(AgentMiddleware[Any, Any]):
-    """Swap a Codex model for ``fallback_ref`` while the subscription allowance is used up."""
+    """Swap a Codex model for ``fallback_refs`` (in order) while the subscription allowance is used up."""
 
     def __init__(
         self,
         *,
-        fallback_ref: str,
+        fallback_refs: Sequence[str],
         build_model: Callable[[str], Any],
         read_quota: QuotaReader,
         read_account: AccountReader,
     ) -> None:
         super().__init__()
-        self._fallback_ref = fallback_ref
+        if not fallback_refs:
+            raise ValueError("CodexQuotaFallbackMiddleware needs at least one fallback model")
+        self._fallback_refs = tuple(fallback_refs)
         self._build_model = build_model
         self._read_quota = read_quota
         self._read_account = read_account
 
-    def _fallback(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
-        return request.override(
-            model=self._build_model(self._fallback_ref),
-            messages=[_portable(m) for m in request.messages],
-        )
+    def _fallback_requests(
+        self, request: ModelRequest[Any]
+    ) -> Iterator[tuple[str, bool, Callable[[], ModelRequest[Any]]]]:
+        """``(ref, is last, build request)`` per fallback in order; models are built when tried."""
+        messages = [_portable(m) for m in request.messages]
+
+        def build(ref: str) -> ModelRequest[Any]:
+            return request.override(model=self._build_model(ref), messages=messages)
+
+        last = len(self._fallback_refs) - 1
+        for index, ref in enumerate(self._fallback_refs):
+            yield ref, index == last, functools.partial(build, ref)
+
+    def _call_fallbacks(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        for ref, is_last, build in self._fallback_requests(request):
+            try:
+                return handler(build())
+            except Exception as exc:
+                if is_last:
+                    raise
+                logger.warning("CodexQuotaFallback: %s failed (%r); trying the next", ref, exc)
+        raise AssertionError("unreachable")
+
+    async def _acall_fallbacks(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any]:
+        for ref, is_last, build in self._fallback_requests(request):
+            try:
+                return await handler(build())
+            except Exception as exc:
+                if is_last:
+                    raise
+                logger.warning("CodexQuotaFallback: %s failed (%r); trying the next", ref, exc)
+        raise AssertionError("unreachable")
 
     def _known_used_up(self) -> bool:
         """True while the logged-in account's plan is remembered as used up (blocking)."""
@@ -131,7 +170,7 @@ class CodexQuotaFallbackMiddleware(AgentMiddleware[Any, Any]):
         if read is None:
             logger.warning(
                 "CodexQuotaFallback: call failed and the allowance could not be read; using %s once",
-                self._fallback_ref,
+                ", ".join(self._fallback_refs),
             )
             return True
         account, quota = read
@@ -142,7 +181,7 @@ class CodexQuotaFallbackMiddleware(AgentMiddleware[Any, Any]):
         logger.warning(
             "CodexQuotaFallback: ChatGPT allowance used up until %s; using %s",
             time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(until)),
-            self._fallback_ref,
+            ", ".join(self._fallback_refs),
         )
         return True
 
@@ -161,13 +200,13 @@ class CodexQuotaFallbackMiddleware(AgentMiddleware[Any, Any]):
         if not isinstance(request.model, CodexChatOpenAI):
             return handler(request)
         if self._known_used_up():
-            return handler(self._fallback(request))
+            return self._call_fallbacks(request, handler)
         try:
             return handler(request)
         except Exception as exc:
             if not _may_be_used_up(exc) or not self._plan_used_up(self._read_or_none()):
                 raise
-        return handler(self._fallback(request))
+        return self._call_fallbacks(request, handler)
 
     async def awrap_model_call(
         self,
@@ -177,7 +216,7 @@ class CodexQuotaFallbackMiddleware(AgentMiddleware[Any, Any]):
         if not isinstance(request.model, CodexChatOpenAI):
             return await handler(request)
         if await asyncio.to_thread(self._known_used_up):
-            return await handler(self._fallback(request))
+            return await self._acall_fallbacks(request, handler)
         try:
             return await handler(request)
         except Exception as exc:
@@ -186,7 +225,7 @@ class CodexQuotaFallbackMiddleware(AgentMiddleware[Any, Any]):
             read = await asyncio.to_thread(self._read_or_none)
             if not self._plan_used_up(read):
                 raise
-        return await handler(self._fallback(request))
+        return await self._acall_fallbacks(request, handler)
 
 
 __all__ = ["CodexQuotaFallbackMiddleware", "read_codex_account", "read_codex_quota"]
