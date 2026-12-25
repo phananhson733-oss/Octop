@@ -74,7 +74,7 @@ def install(app: Any, server: Any) -> None:
                 request.state.octop_user,
                 request.method,
                 path,
-                request.url.query,
+                request.query_params.multi_items(),
             )
             request.state.octop_api_scope = scope
         except OctopError as exc:

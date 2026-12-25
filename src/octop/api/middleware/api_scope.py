@@ -178,26 +178,30 @@ def attachment_allows(
     scope: str,
     method: str,
     path: str,
-    query: str,
+    query: list[tuple[str, str]],
     owns_agent: Callable[[str], bool] | None = None,
 ) -> bool:
-    """Whether ``scope`` may open the chat attachment this GET names."""
+    """Whether ``scope`` may open the chat attachment this GET names.
+
+    ``query`` is the request's own parse (``request.query_params.multi_items()``), the
+    one the route reads its parameters from, so both see the same file name.
+    """
     if ("GET" if method == "HEAD" else method) != "GET":
         return False
     for pattern, param in _ATTACHMENTS.get(scope, ()):
         found = pattern.fullmatch(path)
         if found is None:
             continue
-        params = parse_qs(query, keep_blank_values=True)
-        values = params.get(param, [])
-        if len(values) != 1 or "as_user" in params:
+        names = [name for name, _value in query]
+        values = [value for name, value in query if name == param]
+        if len(values) != 1 or "as_user" in names:
             return False
         return _attachment_path(values[0]) and _owned(found, owns_agent)
     return False
 
 
 def _attachment_path(raw: str) -> bool:
-    if ":" in raw or raw.startswith(("/", "\\")):
+    if ":" in raw or raw.startswith(("/", "\\")) or not raw.isprintable():
         return False
     parts = raw.replace("\\", "/").split("/")
     return (
@@ -207,14 +211,30 @@ def _attachment_path(raw: str) -> bool:
     )
 
 
-def request_scope(server: Any, user: Any, method: str, path: str, query: str = "") -> str | None:
+def assert_attachment_param(scope: str | None, value: str) -> None:
+    """In the route, refuse a scoped account a file name outside its attachments.
+
+    The middleware already checked the query; this checks the value the route was given,
+    so the two parses cannot disagree.
+    """
+    if scope is not None and not _attachment_path(value):
+        raise forbidden()
+
+
+def request_scope(
+    server: Any,
+    user: Any,
+    method: str,
+    path: str,
+    query: list[tuple[str, str]] | None = None,
+) -> str | None:
     """The account's scope, after refusing a request outside it. Blocking (database)."""
     scope = scope_of(server, user)
     if scope is None:
         return None
     owns = agent_owner_check(server, user)
     if not scope_allows(scope, method, path, user.id, owns) and not attachment_allows(
-        scope, method, path, query, owns
+        scope, method, path, query or [], owns
     ):
         raise forbidden()
     return scope

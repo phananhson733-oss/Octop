@@ -24,6 +24,7 @@ from octop.api.common.workspace import (
     workspace_api_path,
 )
 from octop.api.deps import current_user, get_server
+from octop.api.middleware.api_scope import assert_attachment_param
 from octop.infra.agents.providers.codex_image_tool import generate_to_workspace
 from octop.infra.agents.security.shared_asset_guard import (
     archive_contains_protected_shared_assets,
@@ -693,6 +694,7 @@ async def upload_file(
     },
 )
 async def download_file(
+    request: Request,
     agent_id: str,
     path: str,
     from_workspace: bool = Query(default=False, description=_FROM_WORKSPACE_DESC),
@@ -708,6 +710,7 @@ async def download_file(
     paths are allowed only for this workspace, OS temp, and legacy browser
     screenshots. The control-plane home and system roots are denied.
     """
+    assert_attachment_param(getattr(request.state, "octop_api_scope", None), path)
     ws = await require_agent_workspace(agent_id, user=user, as_user=as_user, server=server)
     io_path = _workspace_io_path(path, from_workspace=from_workspace)
     _guard_workspace_target(io_path, server=server, agent_id=agent_id, ws=ws)
@@ -827,6 +830,7 @@ async def write_doc(
     response_class=StreamingResponse,
 )
 async def preview_media(
+    request: Request,
     agent_id: str,
     source: str = Query(..., description="``file://`` URL or workspace-relative path"),
     mime_type: str | None = Query(default=None, alias="mime_type"),
@@ -835,6 +839,7 @@ async def preview_media(
     server: Any = Depends(get_server),
 ) -> Response:
     """Stream an image or video inline for dashboard tool-result previews."""
+    assert_attachment_param(getattr(request.state, "octop_api_scope", None), source)
     path_agent = _agent_id_from_media_source(source)
     effective_agent = path_agent or agent_id
     ws = await require_running_workspace(effective_agent, user=user, as_user=as_user, server=server)

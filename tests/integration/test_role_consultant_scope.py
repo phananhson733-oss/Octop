@@ -177,7 +177,12 @@ def test_consultant_attachments_are_its_agents_inbound_and_outbound_files():
     owns = {"mine"}.__contains__
     preview = "/api/agents/mine/media/preview"
     download = "/api/agents/mine/workspace/download"
-    allowed = api_scope.attachment_allows
+    from urllib.parse import parse_qsl
+
+    def allowed(scope: str, method: str, path: str, query: str, owns: Any) -> bool:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        return api_scope.attachment_allows(scope, method, path, pairs, owns)
+
     assert allowed(
         "consultant", "GET", preview, "source=inbound%2Fshot.png&mime_type=image%2Fpng", owns
     )
@@ -192,6 +197,8 @@ def test_consultant_attachments_are_its_agents_inbound_and_outbound_files():
         "path=..%5Cinbound%5Ca",
         "path=inbound/a&path=SOUL.md",
         "path=inbound/a&as_user=1",
+        "path=inbound/a%00",
+        "path=inbound/a%0A",
         "",
     ):
         assert not allowed("consultant", "GET", download, query, owns), query
