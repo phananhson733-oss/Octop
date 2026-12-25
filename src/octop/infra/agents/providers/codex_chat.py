@@ -25,7 +25,11 @@ from langchain_openai import ChatOpenAI
 from octop_harness.llm.factory import _sanitize_input_messages
 from pydantic import Field
 
-from octop.infra.agents.middleware.blocked_image_retry import _FINISH_KEYS, is_failed_stream
+from octop.infra.agents.middleware.blocked_image_retry import (
+    _FINISH_KEYS,
+    EmptyModelResponseError,
+    is_failed_stream,
+)
 from octop.infra.agents.providers.codex_apply import CODEX_PROVIDER_NAME
 from octop.infra.agents.providers.codex_oauth import CODEX_BASE_URL, get_valid_access_token
 from octop.infra.agents.providers.codex_quota import CodexQuotaFallback, portable
@@ -135,9 +139,11 @@ class CodexChatOpenAI(ChatOpenAI):
                     raise
                 logger.warning("CodexQuotaFallback: %r failed (%r); trying the next", model, exc)
                 continue
-            if held.open or is_last:
+            if held.open:
                 yield from held.flush()
                 return
+            if is_last:
+                raise EmptyModelResponseError(_NO_ANSWER)
             logger.warning("CodexQuotaFallback: %r returned no answer; trying the next", model)
 
     async def _astream(
@@ -181,11 +187,17 @@ class CodexChatOpenAI(ChatOpenAI):
                     raise
                 logger.warning("CodexQuotaFallback: %r failed (%r); trying the next", model, exc)
                 continue
-            if held.open or is_last:
+            if held.open:
                 for out in held.flush():
                     yield out
                 return
+            if is_last:
+                raise EmptyModelResponseError(_NO_ANSWER)
             logger.warning("CodexQuotaFallback: %r returned no answer; trying the next", model)
+
+
+# No fallback answered: raised rather than returning an empty reply, which a summary would keep
+_NO_ANSWER = "the Codex allowance is used up and no fallback model returned an answer"
 
 
 class _Held:
@@ -202,9 +214,11 @@ class _Held:
             return [chunk]
         self._chunks.append(chunk)
         self._message = chunk.message if self._message is None else self._message + chunk.message
-        # Chat Completions puts ``finish_reason`` on the chunk, not on the message
+        # Chat Completions puts ``finish_reason`` on the chunk, not on the message. A filtered
+        # reply carries one too but delivers nothing, so it does not count as an answer.
         info = chunk.generation_info or {}
-        if is_failed_stream(self._message) and not any(info.get(key) for key in _FINISH_KEYS):
+        finished = any(info.get(key) not in (None, "", "content_filter") for key in _FINISH_KEYS)
+        if is_failed_stream(self._message) and not finished:
             return []
         self.open = True
         return self.flush()

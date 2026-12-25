@@ -439,3 +439,43 @@ def test_only_the_connection_test_turns_the_fallback_off() -> None:
     assert build_probe_chat_model(row, model_id="gpt-6.2-sol").quota_fallback is True
     probe = build_probe_chat_model(row, model_id="gpt-6.2-sol", quota_fallback=False)
     assert probe.quota_fallback is False
+
+
+async def test_no_fallback_answering_raises_instead_of_an_empty_reply(
+    backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A summary that took an empty reply would replace the older messages with nothing.
+    from octop.infra.agents.middleware.blocked_image_retry import EmptyModelResponseError
+
+    backend.empty = {"gpt-6.2-sol"}
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    models = _Models(**{_DEEPSEEK_REF: ValueError("unknown provider")})
+    _install(monkeypatch, _quota(100), models)
+
+    with pytest.raises(EmptyModelResponseError):
+        await _codex().ainvoke([HumanMessage(content="summarize")])
+
+
+async def test_a_filtered_fallback_reply_moves_to_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    calls: list[str] = []
+
+    async def astream(model: ChatOpenAI, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        calls.append(model.model_name)
+        if model.model_name == "gpt-6.2-sol":
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(content=""),
+                generation_info={"finish_reason": "content_filter"},
+            )
+            return
+        yield ChatGenerationChunk(message=AIMessageChunk(content="page text"))
+
+    monkeypatch.setattr(ChatOpenAI, "_astream", astream)
+    _install(monkeypatch, _quota(100))
+
+    reply = await _codex().ainvoke([HumanMessage(content="read")])
+
+    assert reply.content == "page text"
+    assert calls == ["gpt-6.2-sol", "deepseek-flash"]
