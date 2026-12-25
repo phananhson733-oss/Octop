@@ -6,25 +6,38 @@ answers it with a Cloudflare challenge page, so every chat turn routed to a Chat
 model failed — including any turn with an image, which picks it as the only vision
 model. Requests here take the shape the backend accepts from the image tool
 (``codex_image.py``): streamed, nothing stored, the system prompt as ``instructions``.
+
+While the plan's allowance is used up (``codex_quota.py``), the model hands each call to the
+configured fallback models, so every caller is covered, not only agent turns.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import logging
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
+import openai
+from langchain_core.messages import BaseMessage
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
 from octop_harness.llm.factory import _sanitize_input_messages
 from pydantic import Field
 
 from octop.infra.agents.providers.codex_apply import CODEX_PROVIDER_NAME
 from octop.infra.agents.providers.codex_oauth import CODEX_BASE_URL, get_valid_access_token
+from octop.infra.agents.providers.codex_quota import CodexQuotaFallback, portable
 from octop.infra.utils.paths import PathLayout
+
+logger = logging.getLogger(__name__)
 
 CODEX_BASE_URL_MARK = "chatgpt.com/backend-api/codex"
 
 # Where the stored ChatGPT login lives; set by ``install_codex_chat_builder``
 _login_paths: PathLayout | None = None
+# Models that answer while the allowance is used up; set by ``install_codex_chat_builder``
+_quota_fallback: CodexQuotaFallback | None = None
 
 # Codex clients always send instructions; this one stands in when a call has no system prompt
 _FALLBACK_INSTRUCTIONS = "You are a helpful assistant."
@@ -82,6 +95,112 @@ class CodexChatOpenAI(ChatOpenAI):
             payload.pop(key, None)
         return payload
 
+    # The backend only streams (``streaming`` is always on), so every call, invoke() included,
+    # comes through these two.
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        fallback = _quota_fallback
+        if fallback is None:
+            yield from super()._stream(messages, stop, run_manager, **kwargs)
+            return
+        if not fallback.known_used_up():
+            yielded = False
+            try:
+                for chunk in super()._stream(messages, stop, run_manager, **kwargs):
+                    yielded = True
+                    yield chunk
+                return
+            except Exception as exc:
+                if yielded or not _rate_limited(exc) or not fallback.confirm_used_up():
+                    raise
+        for model, is_last in _fallback_models(fallback):
+            yielded = False
+            try:
+                for chunk in model._stream(_portable(messages), stop, run_manager, **kwargs):
+                    yielded = True
+                    yield chunk
+                return
+            except Exception as exc:
+                if yielded or is_last:
+                    raise
+                logger.warning("CodexQuotaFallback: %r failed (%r); trying the next", model, exc)
+
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        fallback = _quota_fallback
+        if fallback is None:
+            async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
+                yield chunk
+            return
+        if not await asyncio.to_thread(fallback.known_used_up):
+            yielded = False
+            try:
+                async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
+                    yielded = True
+                    yield chunk
+                return
+            except Exception as exc:
+                if (
+                    yielded
+                    or not _rate_limited(exc)
+                    or not await asyncio.to_thread(fallback.confirm_used_up)
+                ):
+                    raise
+        for model, is_last in _fallback_models(fallback):
+            yielded = False
+            try:
+                async for chunk in model._astream(_portable(messages), stop, run_manager, **kwargs):
+                    yielded = True
+                    yield chunk
+                return
+            except Exception as exc:
+                if yielded or is_last:
+                    raise
+                logger.warning("CodexQuotaFallback: %r failed (%r); trying the next", model, exc)
+
+
+def _rate_limited(exc: BaseException) -> bool:
+    return isinstance(exc, openai.APIStatusError) and exc.status_code == 429
+
+
+def _portable(messages: list[BaseMessage]) -> list[BaseMessage]:
+    return [portable(m) for m in messages]
+
+
+def _fallback_models(fallback: CodexQuotaFallback) -> Iterator[tuple[ChatOpenAI, bool]]:
+    """``(model, is last)`` per usable fallback in order; each is built when reached.
+
+    The call's arguments (bound tools, reasoning settings) are passed on as they are, so only
+    other OpenAI-protocol models qualify; Codex models would come straight back here.
+    """
+    last = len(fallback.fallback_refs) - 1
+    for index, ref in enumerate(fallback.fallback_refs):
+        try:
+            model = fallback.build_model(ref)
+        except Exception:
+            if index == last:
+                raise
+            logger.warning(
+                "CodexQuotaFallback: cannot build %s; trying the next", ref, exc_info=True
+            )
+            continue
+        if isinstance(model, CodexChatOpenAI) or not isinstance(model, ChatOpenAI):
+            if index == last:
+                raise RuntimeError(f"Codex fallback {ref!r} is not an OpenAI-protocol model")
+            logger.warning("CodexQuotaFallback: %s is not an OpenAI-protocol model; skipped", ref)
+            continue
+        yield model, index == last
+
 
 def _login_api_key(provider: Any) -> str | Callable[[], str]:
     """The ``openai-codex`` key as a callable that refreshes the stored login when it expires.
@@ -122,16 +241,20 @@ def build_codex_chat_model(
     return CodexChatOpenAI(**kwargs)
 
 
-def install_codex_chat_builder(paths: PathLayout | None = None) -> None:
+def install_codex_chat_builder(
+    paths: PathLayout | None = None, quota_fallback: CodexQuotaFallback | None = None
+) -> None:
     """Have octop-harness build ChatGPT-login providers with :class:`CodexChatOpenAI`.
 
     With *paths*, the ``openai-codex`` provider reads its token from the stored login there.
+    With *quota_fallback*, Codex models answer with its models while the allowance is used up.
     """
     from octop_harness.llm import factory
 
-    global _login_paths
+    global _login_paths, _quota_fallback
     if paths is not None:
         _login_paths = paths
+    _quota_fallback = quota_fallback
     original = factory._build_openai
     if getattr(original, "_octop_codex", False):
         return

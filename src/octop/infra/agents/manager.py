@@ -39,6 +39,11 @@ from octop.infra.agents.memory.backend import memory_backend_from_agent_config
 from octop.infra.agents.memory.slim import MemorySlimCoordinator
 from octop.infra.agents.memory_shared_access import shared_memory_tools
 from octop.infra.agents.providers import HostModelFactory, ProviderStore, sync_providers_to_harness
+from octop.infra.agents.providers.codex_quota import (
+    CodexQuotaFallback,
+    read_codex_account,
+    read_codex_quota,
+)
 from octop.infra.agents.providers.health import ModelHealthRegistry
 from octop.infra.agents.providers.reasoning import reasoning_request_parameters
 from octop.infra.agents.security import SecuritySettingsStore, ToolGuardRulesStore
@@ -694,6 +699,17 @@ class AgentManager:
             paths=paths,
         )
         self._host_models = HostModelFactory()
+        # One per instance: every Codex model and agent shares it while the allowance is used up
+        self._codex_quota_fallback = (
+            CodexQuotaFallback(
+                fallback_refs=self._config.codex_fallback_models,
+                build_model=self._chat_model_for_ref,
+                read_quota=functools.partial(read_codex_quota, paths),
+                read_account=functools.partial(read_codex_account, paths),
+            )
+            if self._config.codex_fallback_models
+            else None
+        )
         self._model_health = ModelHealthRegistry()
         self._connector_svc = ConnectorService(
             repo=repos.connector_repo,
@@ -787,7 +803,7 @@ class AgentManager:
         install_subagent_model_guard()
         self._tool_guard_rules.ensure_seeded()
         # Before any model is built: ChatGPT-login models need the Responses API
-        install_codex_chat_builder(self._paths)
+        install_codex_chat_builder(self._paths, self._codex_quota_fallback)
         providers = self._providers.build_harness_configs()
         self._harness_manager = HarnessAgentManager(
             providers=providers,
@@ -5663,8 +5679,6 @@ class AgentManager:
         from octop.infra.agents.middleware.browser_profile import BrowserProfileMiddleware
         from octop.infra.agents.middleware.codex_quota_fallback import (
             CodexQuotaFallbackMiddleware,
-            read_codex_account,
-            read_codex_quota,
         )
         from octop.infra.agents.middleware.host_dispatch_guard import HostDispatchGuardMiddleware
         from octop.infra.agents.middleware.mcp_output_schema import (
@@ -5722,15 +5736,8 @@ class AgentManager:
             *(() if harness_handles_mcp_tool_errors() else (McpOutputSchemaMiddleware(),)),
             WorkspaceImageMaterializeMiddleware(workspace=ws, locale=agent_locale),
             *(
-                [
-                    CodexQuotaFallbackMiddleware(
-                        fallback_refs=self._config.codex_fallback_models,
-                        build_model=self._chat_model_for_ref,
-                        read_quota=functools.partial(read_codex_quota, self.paths),
-                        read_account=functools.partial(read_codex_account, self.paths),
-                    )
-                ]
-                if self._config.codex_fallback_models
+                [CodexQuotaFallbackMiddleware(self._codex_quota_fallback)]
+                if self._codex_quota_fallback is not None
                 else []
             ),
             BlockedImageRetryMiddleware(),

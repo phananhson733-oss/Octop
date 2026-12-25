@@ -19,9 +19,11 @@ from octop.config import load_config
 from octop.infra.agents.middleware import codex_quota_fallback as mod
 from octop.infra.agents.middleware.blocked_image_retry import EmptyModelResponseError
 from octop.infra.agents.middleware.codex_quota_fallback import CodexQuotaFallbackMiddleware
+from octop.infra.agents.providers import codex_quota as quota_mod
 from octop.infra.agents.providers.codex_chat import build_codex_chat_model
 from octop.infra.agents.providers.codex_image import CodexQuota, QuotaWindow
 from octop.infra.agents.providers.codex_oauth import CODEX_BASE_URL
+from octop.infra.agents.providers.codex_quota import CodexQuotaFallback
 
 _FALLBACK_REF = "DeepSeek/deepseek-v4-flash"
 _ACCOUNT = "acct-a"
@@ -29,9 +31,9 @@ _ACCOUNT = "acct-a"
 
 @pytest.fixture(autouse=True)
 def _fresh_state() -> Iterator[None]:
-    mod._reset_exhausted_state()
+    quota_mod._reset_exhausted_state()
     yield
-    mod._reset_exhausted_state()
+    quota_mod._reset_exhausted_state()
 
 
 def _codex() -> Any:
@@ -104,10 +106,12 @@ def _middleware(
         return account, quota
 
     return CodexQuotaFallbackMiddleware(
-        fallback_refs=refs,
-        build_model=built,
-        read_quota=read,
-        read_account=lambda: account,
+        CodexQuotaFallback(
+            fallback_refs=refs,
+            build_model=built,
+            read_quota=read,
+            read_account=lambda: account,
+        )
     )
 
 
@@ -141,7 +145,7 @@ async def test_rate_limit_with_allowance_left_is_raised() -> None:
         await middleware.awrap_model_call(_request(_codex()), handler.acall)  # type: ignore[arg-type]
 
     assert built.refs == []
-    assert mod._exhausted_until == {}
+    assert quota_mod._exhausted_until == {}
 
 
 async def test_unreadable_allowance_falls_back_once() -> None:
@@ -151,11 +155,11 @@ async def test_unreadable_allowance_falls_back_once() -> None:
     await middleware.awrap_model_call(_request(_codex()), handler.acall)  # type: ignore[arg-type]
 
     assert built.refs == [_FALLBACK_REF]
-    assert mod._exhausted_until == {}
+    assert quota_mod._exhausted_until == {}
 
 
 async def test_codex_is_tried_again_after_the_reset() -> None:
-    mod._exhausted_until[_ACCOUNT] = time.time() - 1
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() - 1
     built, handler = _Built(), _Handler(codex_limited=False)
     codex = _codex()
 
@@ -171,12 +175,12 @@ async def test_used_up_plan_without_reset_time_waits_a_default_window() -> None:
 
     await _middleware(_quota(100), built).awrap_model_call(_request(_codex()), handler.acall)  # type: ignore[arg-type]
 
-    assert mod._exhausted_until[_ACCOUNT] >= before + mod.UNKNOWN_RESET_S
+    assert quota_mod._exhausted_until[_ACCOUNT] >= before + quota_mod.UNKNOWN_RESET_S
 
 
 async def test_other_models_pass_through() -> None:
     built, handler = _Built(), _Handler()
-    mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
     other = object()
 
     await _middleware(_quota(100), built).awrap_model_call(_request(other), handler.acall)  # type: ignore[arg-type]
@@ -196,7 +200,7 @@ def test_sync_path_falls_back() -> None:
 
 
 async def test_another_login_tries_codex_again() -> None:
-    mod._exhausted_until[_ACCOUNT] = time.time() + 3600
+    quota_mod._exhausted_until[_ACCOUNT] = time.time() + 3600
     built, handler = _Built(), _Handler(codex_limited=False)
     codex = _codex()
 
@@ -254,7 +258,7 @@ async def test_failed_stream_with_used_up_plan_falls_back() -> None:
     await _middleware(_quota(100), built).awrap_model_call(_request(_codex()), handler)  # type: ignore[arg-type]
     assert built.refs == [_FALLBACK_REF]
 
-    mod._reset_exhausted_state()
+    quota_mod._reset_exhausted_state()
     with pytest.raises(EmptyModelResponseError):
         await _middleware(_quota(10), _Built()).awrap_model_call(_request(_codex()), handler)  # type: ignore[arg-type]
 
