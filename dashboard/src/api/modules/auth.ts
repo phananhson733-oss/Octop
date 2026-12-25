@@ -95,6 +95,8 @@ export interface OctopUser {
    * ``null`` or omitted means local shell.
    */
   default_backend_type?: string | null;
+  /** Role makes the SEO workbench read-only (view data, save reports). */
+  seo_read_only?: boolean;
 }
 
 export interface LoginResponse {

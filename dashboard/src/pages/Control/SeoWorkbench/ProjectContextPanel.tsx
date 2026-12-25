@@ -23,6 +23,7 @@ import {
 import { useServerTimezone } from "../../../hooks/useServerTimezone";
 import { formatServerIsoDateTime } from "../../../utils/formatMessageTime";
 import { apiErrorMessage } from "../../../utils/apiError";
+import { useSeoReadOnly } from "./useSeoReadOnly";
 import styles from "./index.module.less";
 
 const { Text } = Typography;
@@ -35,6 +36,7 @@ const PROSE_MAX = 4000;
 export function ProjectContextPanel({ projectId }: { projectId: string }) {
   const { t } = useTranslation();
   const timeZone = useServerTimezone();
+  const readOnly = useSeoReadOnly();
   const [data, setData] = useState<ProjectContext>();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -91,6 +93,7 @@ export function ProjectContextPanel({ projectId }: { projectId: string }) {
         <Input.TextArea
           aria-label={label}
           value={value}
+          readOnly={readOnly}
           maxLength={PROSE_MAX}
           showCount
           autoSize={{ minRows: 2, maxRows: 8 }}
@@ -99,17 +102,19 @@ export function ProjectContextPanel({ projectId }: { projectId: string }) {
           }
         />
         <div className={styles.toolbar}>
-          <Button
-            size="small"
-            disabled={busy || value === (stored?.content ?? "")}
-            onClick={async () => {
-              if (await apply([save(value)]))
-                setDrafts(({ [draftKey]: _, ...rest }) => rest);
-            }}
-          >
-            {t("seo.contextSave")}
-          </Button>
-          {remove && (
+          {!readOnly && (
+            <Button
+              size="small"
+              disabled={busy || value === (stored?.content ?? "")}
+              onClick={async () => {
+                if (await apply([save(value)]))
+                  setDrafts(({ [draftKey]: _, ...rest }) => rest);
+              }}
+            >
+              {t("seo.contextSave")}
+            </Button>
+          )}
+          {!readOnly && remove && (
             <Popconfirm
               title={t("seo.contextDeleteConfirm")}
               okText={t("seo.contextDelete")}
@@ -193,63 +198,66 @@ export function ProjectContextPanel({ projectId }: { projectId: string }) {
                 title: "",
                 key: "remove",
                 width: 90,
-                render: (_, row) => (
-                  <Button
-                    size="small"
-                    disabled={busy}
-                    onClick={() =>
-                      void apply([{ remove_competitors: [row.domain] }])
-                    }
-                  >
-                    {t("seo.contextRemove")}
-                  </Button>
-                ),
+                render: (_, row) =>
+                  !readOnly && (
+                    <Button
+                      size="small"
+                      disabled={busy}
+                      onClick={() =>
+                        void apply([{ remove_competitors: [row.domain] }])
+                      }
+                    >
+                      {t("seo.contextRemove")}
+                    </Button>
+                  ),
               },
             ]}
           />
-          <Form
-            form={competitorForm}
-            layout="inline"
-            onFinish={async (values) => {
-              const ok = await apply([
-                {
-                  add_competitors: [
-                    {
-                      domain: values.domain,
-                      ...(values.name ? { name: values.name } : {}),
-                      ...(values.notes ? { notes: values.notes } : {}),
-                    },
-                  ],
-                },
-              ]);
-              if (ok) competitorForm.resetFields();
-            }}
-          >
-            <Form.Item name="domain" rules={[{ required: true }]}>
-              <Input
-                aria-label={t("seo.competitorDomain")}
-                placeholder="competitor.com"
-                maxLength={255}
-              />
-            </Form.Item>
-            <Form.Item name="name">
-              <Input
-                aria-label={t("seo.competitorName")}
-                placeholder={t("seo.competitorName")}
-                maxLength={120}
-              />
-            </Form.Item>
-            <Form.Item name="notes">
-              <Input
-                aria-label={t("seo.notes")}
-                placeholder={t("seo.notes")}
-                maxLength={500}
-              />
-            </Form.Item>
-            <Button htmlType="submit" disabled={busy}>
-              {t("seo.addCompetitor")}
-            </Button>
-          </Form>
+          {!readOnly && (
+            <Form
+              form={competitorForm}
+              layout="inline"
+              onFinish={async (values) => {
+                const ok = await apply([
+                  {
+                    add_competitors: [
+                      {
+                        domain: values.domain,
+                        ...(values.name ? { name: values.name } : {}),
+                        ...(values.notes ? { notes: values.notes } : {}),
+                      },
+                    ],
+                  },
+                ]);
+                if (ok) competitorForm.resetFields();
+              }}
+            >
+              <Form.Item name="domain" rules={[{ required: true }]}>
+                <Input
+                  aria-label={t("seo.competitorDomain")}
+                  placeholder="competitor.com"
+                  maxLength={255}
+                />
+              </Form.Item>
+              <Form.Item name="name">
+                <Input
+                  aria-label={t("seo.competitorName")}
+                  placeholder={t("seo.competitorName")}
+                  maxLength={120}
+                />
+              </Form.Item>
+              <Form.Item name="notes">
+                <Input
+                  aria-label={t("seo.notes")}
+                  placeholder={t("seo.notes")}
+                  maxLength={500}
+                />
+              </Form.Item>
+              <Button htmlType="submit" disabled={busy}>
+                {t("seo.addCompetitor")}
+              </Button>
+            </Form>
+          )}
         </div>
       </Card>
       <Card size="small" title={t("seo.keyPages")}>
@@ -274,75 +282,78 @@ export function ProjectContextPanel({ projectId }: { projectId: string }) {
                 title: "",
                 key: "remove",
                 width: 90,
-                render: (_, row) => (
-                  <Button
-                    size="small"
-                    disabled={busy}
-                    onClick={() =>
-                      void apply([{ remove_key_pages: [row.url] }])
-                    }
-                  >
-                    {t("seo.contextRemove")}
-                  </Button>
-                ),
+                render: (_, row) =>
+                  !readOnly && (
+                    <Button
+                      size="small"
+                      disabled={busy}
+                      onClick={() =>
+                        void apply([{ remove_key_pages: [row.url] }])
+                      }
+                    >
+                      {t("seo.contextRemove")}
+                    </Button>
+                  ),
               },
             ]}
           />
-          <Form
-            form={pageForm}
-            layout="inline"
-            initialValues={{ role: "other" }}
-            onFinish={async (values) => {
-              const ok = await apply([
-                {
-                  add_key_pages: [
-                    {
-                      url: values.url,
-                      role: values.role,
-                      ...(values.topic ? { topic: values.topic } : {}),
-                      ...(values.notes ? { notes: values.notes } : {}),
-                    },
-                  ],
-                },
-              ]);
-              if (ok) pageForm.resetFields();
-            }}
-          >
-            <Form.Item name="url" rules={[{ required: true }]}>
-              <Input
-                aria-label={t("seo.pageUrl")}
-                placeholder="example.com/pricing"
-                maxLength={2048}
-              />
-            </Form.Item>
-            <Form.Item name="role">
-              <Select
-                aria-label={t("seo.pageRole")}
-                style={{ minWidth: 120 }}
-                options={KEY_PAGE_ROLES.map((role) => ({
-                  value: role,
-                  label: t(`seo.role_${role}`),
-                }))}
-              />
-            </Form.Item>
-            <Form.Item name="topic">
-              <Input
-                aria-label={t("seo.pageTopic")}
-                placeholder={t("seo.pageTopic")}
-                maxLength={200}
-              />
-            </Form.Item>
-            <Form.Item name="notes">
-              <Input
-                aria-label={t("seo.pageNotes")}
-                placeholder={t("seo.notes")}
-                maxLength={500}
-              />
-            </Form.Item>
-            <Button htmlType="submit" disabled={busy}>
-              {t("seo.addKeyPage")}
-            </Button>
-          </Form>
+          {!readOnly && (
+            <Form
+              form={pageForm}
+              layout="inline"
+              initialValues={{ role: "other" }}
+              onFinish={async (values) => {
+                const ok = await apply([
+                  {
+                    add_key_pages: [
+                      {
+                        url: values.url,
+                        role: values.role,
+                        ...(values.topic ? { topic: values.topic } : {}),
+                        ...(values.notes ? { notes: values.notes } : {}),
+                      },
+                    ],
+                  },
+                ]);
+                if (ok) pageForm.resetFields();
+              }}
+            >
+              <Form.Item name="url" rules={[{ required: true }]}>
+                <Input
+                  aria-label={t("seo.pageUrl")}
+                  placeholder="example.com/pricing"
+                  maxLength={2048}
+                />
+              </Form.Item>
+              <Form.Item name="role">
+                <Select
+                  aria-label={t("seo.pageRole")}
+                  style={{ minWidth: 120 }}
+                  options={KEY_PAGE_ROLES.map((role) => ({
+                    value: role,
+                    label: t(`seo.role_${role}`),
+                  }))}
+                />
+              </Form.Item>
+              <Form.Item name="topic">
+                <Input
+                  aria-label={t("seo.pageTopic")}
+                  placeholder={t("seo.pageTopic")}
+                  maxLength={200}
+                />
+              </Form.Item>
+              <Form.Item name="notes">
+                <Input
+                  aria-label={t("seo.pageNotes")}
+                  placeholder={t("seo.notes")}
+                  maxLength={500}
+                />
+              </Form.Item>
+              <Button htmlType="submit" disabled={busy}>
+                {t("seo.addKeyPage")}
+              </Button>
+            </Form>
+          )}
         </div>
       </Card>
       <Card
@@ -354,18 +365,22 @@ export function ProjectContextPanel({ projectId }: { projectId: string }) {
           locale={{ emptyText: t("seo.researchLogEmpty") }}
           renderItem={(entry) => (
             <List.Item
-              actions={[
-                <Button
-                  key="remove"
-                  size="small"
-                  disabled={busy}
-                  onClick={() =>
-                    void apply([{ remove_research_log: [entry.log_id] }])
-                  }
-                >
-                  {t("seo.contextRemove")}
-                </Button>,
-              ]}
+              actions={
+                readOnly
+                  ? []
+                  : [
+                      <Button
+                        key="remove"
+                        size="small"
+                        disabled={busy}
+                        onClick={() =>
+                          void apply([{ remove_research_log: [entry.log_id] }])
+                        }
+                      >
+                        {t("seo.contextRemove")}
+                      </Button>,
+                    ]
+              }
             >
               <List.Item.Meta
                 title={entry.summary}

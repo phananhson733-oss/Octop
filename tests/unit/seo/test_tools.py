@@ -650,3 +650,18 @@ async def test_every_tool_result_stays_readable_at_maximum_size(tool_env):
         assert len(seen) == total, name
         if identity:
             assert len({item[identity] for item in seen}) == total, name
+
+
+def test_read_only_expert_gets_no_tool_that_buys_or_changes_data(tool_env):
+    from octop.infra.seo.tools import READ_ONLY_TOOLS
+
+    _configurable, threads, service, tools = tool_env
+    full = set(tools)
+    limited = {tool.name for tool in build_seo_tools(service, "agent-a", threads, read_only=True)}
+    # Every listed name is a real tool, so a rename cannot drop it silently.
+    assert limited == READ_ONLY_TOOLS <= full
+    for name in full - limited:
+        assert not name.startswith(("seo_get_", "seo_list_")), name
+    assert not any(name.startswith("seo_propose_") for name in limited)
+    for name in ("seo_start_audit", "seo_update_project_context", "seo_save_keywords"):
+        assert name in full - limited

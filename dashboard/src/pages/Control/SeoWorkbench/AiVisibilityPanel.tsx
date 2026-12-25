@@ -33,6 +33,7 @@ import { apiErrorMessage } from "../../../utils/apiError";
 import { attemptKey } from "./attemptKey";
 import { safeHttpUrl } from "./SerpPanel";
 import { AskExpertButton } from "./AskExpert";
+import { useSeoReadOnly } from "./useSeoReadOnly";
 import styles from "./index.module.less";
 
 const { Text, Paragraph } = Typography;
@@ -194,6 +195,7 @@ export function AiVisibilityPanel({
 }) {
   const { t } = useTranslation();
   const timeZone = useServerTimezone();
+  const readOnly = useSeoReadOnly();
   const [runId, setRunId] = useState<string>();
   const [branded, setBranded] = useState<AiBranded>("neutral");
   const [gap, setGap] = useState(false);
@@ -289,7 +291,7 @@ export function AiVisibilityPanel({
               <Checkbox.Group
                 aria-label={t("seo.aiEngines")}
                 value={settings.engines}
-                disabled={!!busy}
+                disabled={readOnly || !!busy}
                 onChange={(values) =>
                   values.length &&
                   act("engines", async () =>
@@ -306,30 +308,36 @@ export function AiVisibilityPanel({
                   label: t(`seo.aiEngine_${value}`),
                 }))}
               />
-              <Popconfirm
-                title={t("seo.aiCheck")}
-                description={t("seo.aiPaidConfirm", {
-                  answers: settings.prompt_count * settings.engines.length,
-                  cost: usd(settings.estimate_usd),
-                })}
-                okText={t("seo.serpConfirmBuy")}
-                cancelText={t("seo.cancel")}
-                onConfirm={() => act("check", check)}
-                disabled={
-                  !configured || running || !settings.prompt_count || !!busy
-                }
-              >
-                <Button
-                  type="primary"
-                  loading={busy === "check"}
-                  disabled={!configured || running || !settings.prompt_count}
-                >
-                  {t("seo.aiCheck")}
-                </Button>
-              </Popconfirm>
-              <Text type="secondary">
-                {t("seo.aiEstimate", { cost: usd(settings.estimate_usd) })}
-              </Text>
+              {!readOnly && (
+                <>
+                  <Popconfirm
+                    title={t("seo.aiCheck")}
+                    description={t("seo.aiPaidConfirm", {
+                      answers: settings.prompt_count * settings.engines.length,
+                      cost: usd(settings.estimate_usd),
+                    })}
+                    okText={t("seo.serpConfirmBuy")}
+                    cancelText={t("seo.cancel")}
+                    onConfirm={() => act("check", check)}
+                    disabled={
+                      !configured || running || !settings.prompt_count || !!busy
+                    }
+                  >
+                    <Button
+                      type="primary"
+                      loading={busy === "check"}
+                      disabled={
+                        !configured || running || !settings.prompt_count
+                      }
+                    >
+                      {t("seo.aiCheck")}
+                    </Button>
+                  </Popconfirm>
+                  <Text type="secondary">
+                    {t("seo.aiEstimate", { cost: usd(settings.estimate_usd) })}
+                  </Text>
+                </>
+              )}
             </div>
             {latest?.status === "running" && (
               <Space wrap>
@@ -349,41 +357,49 @@ export function AiVisibilityPanel({
                 />
               </Space>
             )}
-            <Input.TextArea
-              aria-label={t("seo.aiAddPrompts")}
-              value={text}
-              onChange={(event) => setText(event.target.value)}
-              placeholder={t("seo.aiPromptsPlaceholder")}
-              autoSize={{ minRows: 2, maxRows: 6 }}
-            />
-            <div className={styles.toolbar}>
-              <Input
-                aria-label={t("seo.aiTopic")}
-                className={styles.projectSelect}
-                value={topic}
-                onChange={(event) => setTopic(event.target.value)}
-                placeholder={t("seo.aiTopicPlaceholder")}
-              />
-              <Button
-                loading={busy === "add"}
-                disabled={!prompts.length || !!busy}
-                onClick={() =>
-                  act("add", async () => {
-                    await seoApi.addAiPrompts(projectId, prompts, topic.trim());
-                    setText("");
-                    await reload();
-                  })
-                }
-              >
-                {t("seo.aiAddPrompts")}
-              </Button>
-              <Text type="secondary">
-                {t("seo.aiPromptCount", {
-                  count: settings.prompt_count,
-                  max: MAX_PROMPTS,
-                })}
-              </Text>
-            </div>
+            {!readOnly && (
+              <>
+                <Input.TextArea
+                  aria-label={t("seo.aiAddPrompts")}
+                  value={text}
+                  onChange={(event) => setText(event.target.value)}
+                  placeholder={t("seo.aiPromptsPlaceholder")}
+                  autoSize={{ minRows: 2, maxRows: 6 }}
+                />
+                <div className={styles.toolbar}>
+                  <Input
+                    aria-label={t("seo.aiTopic")}
+                    className={styles.projectSelect}
+                    value={topic}
+                    onChange={(event) => setTopic(event.target.value)}
+                    placeholder={t("seo.aiTopicPlaceholder")}
+                  />
+                  <Button
+                    loading={busy === "add"}
+                    disabled={!prompts.length || !!busy}
+                    onClick={() =>
+                      act("add", async () => {
+                        await seoApi.addAiPrompts(
+                          projectId,
+                          prompts,
+                          topic.trim(),
+                        );
+                        setText("");
+                        await reload();
+                      })
+                    }
+                  >
+                    {t("seo.aiAddPrompts")}
+                  </Button>
+                  <Text type="secondary">
+                    {t("seo.aiPromptCount", {
+                      count: settings.prompt_count,
+                      max: MAX_PROMPTS,
+                    })}
+                  </Text>
+                </div>
+              </>
+            )}
             <Table<AiPrompt>
               size="small"
               rowKey="prompt_id"
@@ -405,26 +421,27 @@ export function AiVisibilityPanel({
                 {
                   key: "actions",
                   width: 90,
-                  render: (_, prompt) => (
-                    <Popconfirm
-                      title={t("seo.aiRemoveConfirm")}
-                      okText={t("seo.aiRemove")}
-                      cancelText={t("seo.cancel")}
-                      onConfirm={() =>
-                        act("remove", async () => {
-                          await seoApi.removeAiPrompt(
-                            projectId,
-                            prompt.prompt_id,
-                          );
-                          await reload();
-                        })
-                      }
-                    >
-                      <Button size="small" disabled={!!busy}>
-                        {t("seo.aiRemove")}
-                      </Button>
-                    </Popconfirm>
-                  ),
+                  render: (_, prompt) =>
+                    !readOnly && (
+                      <Popconfirm
+                        title={t("seo.aiRemoveConfirm")}
+                        okText={t("seo.aiRemove")}
+                        cancelText={t("seo.cancel")}
+                        onConfirm={() =>
+                          act("remove", async () => {
+                            await seoApi.removeAiPrompt(
+                              projectId,
+                              prompt.prompt_id,
+                            );
+                            await reload();
+                          })
+                        }
+                      >
+                        <Button size="small" disabled={!!busy}>
+                          {t("seo.aiRemove")}
+                        </Button>
+                      </Popconfirm>
+                    ),
                 },
               ]}
             />

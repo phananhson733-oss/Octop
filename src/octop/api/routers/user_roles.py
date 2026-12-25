@@ -41,9 +41,11 @@ from octop.infra.users.resource_policy import (
     POLICY_HIDDEN_EXPERT_TABS,
     POLICY_MAX_AGENTS,
     POLICY_MONTHLY_BUDGET_USD,
+    POLICY_SEO_ACCESS,
     POLICY_TOKEN_QUOTA,
     POLICY_VISIBLE_NAV,
     POLICY_WORKSPACE_ROOT_DIR,
+    SEO_ACCESS_READ_ONLY,
     active_policy_value,
     allowed_backend_types_of,
     assert_default_backend_allowed,
@@ -84,6 +86,7 @@ _KNOWN_POLICIES = {
     POLICY_DEFAULT_PUBLISHED_EXPERT,
     POLICY_DEFAULT_ASSISTANT,
     POLICY_DEFAULT_MODEL,
+    POLICY_SEO_ACCESS,
     POLICY_ALLOWED_BACKEND_TYPES,
     POLICY_DEFAULT_BACKEND_TYPE,
 }
@@ -261,6 +264,15 @@ def _policies_from_items(items: list[PolicyItem]) -> list[tuple[str, str]]:
         )
     if assistant:
         normalized.append((POLICY_DEFAULT_ASSISTANT, assistant))
+    seo_access = (by_name.get(POLICY_SEO_ACCESS) or "").strip()
+    if seo_access and seo_access != SEO_ACCESS_READ_ONLY:
+        raise OctopError(
+            ErrorCode.FORBIDDEN,
+            f"{POLICY_SEO_ACCESS} accepts only '{SEO_ACCESS_READ_ONLY}'",
+            status=400,
+        )
+    if seo_access:
+        normalized.append((POLICY_SEO_ACCESS, seo_access))
     model = (by_name.get(POLICY_DEFAULT_MODEL) or "").strip()
     provider, _, model_id = model.partition("/")
     if model and (not provider.strip() or not model_id.strip()):

@@ -57,6 +57,7 @@ from octop.infra.seo.provider import (
     supports_search_country,
 )
 from octop.infra.users.identity import Role, User
+from octop.infra.users.resource_policy import role_seo_read_only
 from octop.infra.utils.ulid import new_ulid
 
 
@@ -330,7 +331,22 @@ class SeoService:
         owner = await self.workspace_user_id(user)
         projects = await self.list_projects(owner)
         chat = await _db(_chat_agents, self.repos, user.id, owner)
+        if await self.read_only(user):
+            projects = [p for p in projects if p["project_id"] in chat]
         return [p | {"chat_agent_id": chat.get(p["project_id"])} for p in projects]
+
+    async def read_only(self, user: User) -> bool:
+        """Whether ``user``'s role makes the SEO workbench read-only (see ``role_seo_read_only``)."""
+        if user.is_admin:
+            return False
+        return await _db(role_seo_read_only, self.repos.db, str(user.role))
+
+    async def assert_read_only_project(self, user: User, project_id: str) -> None:
+        """Refuse a read-only account a project none of its experts works on."""
+        owner = await self.workspace_user_id(user)
+        chat = await _db(_chat_agents, self.repos, user.id, owner)
+        if project_id not in chat:
+            raise _error(ErrorCode.NOT_FOUND)
 
     async def _project(self, user_id: int, project_id: str) -> dict[str, Any]:
         # SEO data lives under admins (see workspace_user_id). HTTP checks the seo permission;

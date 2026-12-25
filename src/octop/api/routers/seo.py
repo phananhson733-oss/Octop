@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from octop.api.common.seo_access import seo_read_only_guard
 from octop.api.deps import current_user, get_server, require_admin, require_permission
 from octop.infra.seo import proposals
 from octop.infra.seo.audit.service import SeoAuditService
@@ -32,7 +33,7 @@ from octop.infra.server import OctopServer
 from octop.infra.users.identity import User
 from octop.infra.utils.locale import resolve_request_locale
 
-router = APIRouter(dependencies=[Depends(require_permission("seo"))])
+router = APIRouter(dependencies=[Depends(require_permission("seo")), Depends(seo_read_only_guard)])
 
 
 class Project(BaseModel):

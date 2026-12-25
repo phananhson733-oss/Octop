@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Card, Space, Typography } from "antd";
 import { useTranslation } from "react-i18next";
 import { seoApi, type AiEngine, type LlmModel } from "../../../api/modules/seo";
+import { useCurrentUser } from "../../../hooks/useCurrentUser";
 import { apiErrorMessage } from "../../../utils/apiError";
 import { brandEstimateUsd, promptEstimate } from "../../../utils/seoCosts";
 import type { ToolRenderProps } from "../types";
@@ -156,6 +157,8 @@ async function settle(
  */
 export function SeoPurchaseRenderer(props: ToolRenderProps) {
   const { t } = useTranslation();
+  // The server refuses purchases from a read-only SEO account.
+  const readOnly = useCurrentUser()?.seo_read_only === true;
   const proposal =
     props.status === "done" && props.toolName.startsWith("seo_propose_")
       ? parseProposal(props.output)
@@ -409,15 +412,17 @@ export function SeoPurchaseRenderer(props: ToolRenderProps) {
             <Text type="secondary">{t("seo.purchase.declined")}</Text>
           ) : (
             <Space wrap>
-              <Button
-                type="primary"
-                size="small"
-                loading={phase !== "idle"}
-                disabled={props.isStreaming}
-                onClick={() => void confirm()}
-              >
-                {t("seo.purchase.confirm")}
-              </Button>
+              {!readOnly && (
+                <Button
+                  type="primary"
+                  size="small"
+                  loading={phase !== "idle"}
+                  disabled={props.isStreaming}
+                  onClick={() => void confirm()}
+                >
+                  {t("seo.purchase.confirm")}
+                </Button>
+              )}
               <Button
                 size="small"
                 disabled={props.isStreaming || phase !== "idle"}

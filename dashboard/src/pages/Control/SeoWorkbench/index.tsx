@@ -51,6 +51,7 @@ import { ActionsPanel } from "./ActionsPanel";
 import { ReportEvidenceButton } from "./ReportEvidenceButton";
 import { AskExpertButton, AskExpertContext, openExpertChat } from "./AskExpert";
 import { useSearchTabs } from "./searchTabs";
+import { useSeoReadOnly } from "./useSeoReadOnly";
 import { SEO_VIEWS, SeoNav, ViewHeader, type SeoView } from "./SeoNav";
 import styles from "./index.module.less";
 
@@ -364,6 +365,7 @@ function ProjectWorkspace({
   const [opened, setOpened] = useState<SeoView[]>([view.key]);
   if (!opened.includes(view.key)) setOpened([...opened, view.key]);
   const timeZone = useServerTimezone();
+  const readOnly = useSeoReadOnly();
   const id = project.project_id;
   const tabs = useSearchTabs(id);
   const [runs, setRuns] = useState<RunSummary[]>([]);
@@ -684,71 +686,73 @@ function ProjectWorkspace({
   const panels: Record<SeoView, () => React.ReactNode> = {
     research: () => (
       <div className={styles.stack}>
-        <Card size="small" title={t("seo.researchNew")}>
-          <div className={styles.stack}>
-            <label>
-              {t("seo.seeds")}
-              <Input.TextArea
-                aria-label={t("seo.seeds")}
-                value={seeds}
-                onChange={(event) => setSeeds(event.target.value)}
-                rows={2}
-                placeholder={t("seo.seedsPlaceholder")}
-              />
-            </label>
-            <div className={styles.toolbar}>
-              <Select
-                aria-label={t("seo.mode")}
-                value={mode}
-                onChange={setMode}
-                options={["auto", "related", "suggestions", "ideas"].map(
-                  (value) => ({
+        {!readOnly && (
+          <Card size="small" title={t("seo.researchNew")}>
+            <div className={styles.stack}>
+              <label>
+                {t("seo.seeds")}
+                <Input.TextArea
+                  aria-label={t("seo.seeds")}
+                  value={seeds}
+                  onChange={(event) => setSeeds(event.target.value)}
+                  rows={2}
+                  placeholder={t("seo.seedsPlaceholder")}
+                />
+              </label>
+              <div className={styles.toolbar}>
+                <Select
+                  aria-label={t("seo.mode")}
+                  value={mode}
+                  onChange={setMode}
+                  options={["auto", "related", "suggestions", "ideas"].map(
+                    (value) => ({
+                      value,
+                      label: t(`seo.mode_${value}`),
+                    }),
+                  )}
+                />
+                <Select
+                  aria-label={t("seo.limit")}
+                  value={limit}
+                  onChange={setLimit}
+                  options={[150, 300, 500].map((value) => ({
                     value,
-                    label: t(`seo.mode_${value}`),
-                  }),
-                )}
-              />
-              <Select
-                aria-label={t("seo.limit")}
-                value={limit}
-                onChange={setLimit}
-                options={[150, 300, 500].map((value) => ({
-                  value,
-                  label: String(value),
-                }))}
-              />
+                    label: String(value),
+                  }))}
+                />
+                <Checkbox
+                  checked={clickstream}
+                  onChange={(e) => setClickstream(e.target.checked)}
+                >
+                  {t("seo.clickstream")}
+                </Checkbox>
+                <Checkbox
+                  checked={group}
+                  onChange={(e) => setGroup(e.target.checked)}
+                >
+                  {t("seo.group")}
+                </Checkbox>
+              </div>
               <Checkbox
-                checked={clickstream}
-                onChange={(e) => setClickstream(e.target.checked)}
+                checked={paid}
+                onChange={(e) => setPaid(e.target.checked)}
               >
-                {t("seo.clickstream")}
+                {t("seo.confirmPaid")}
               </Checkbox>
-              <Checkbox
-                checked={group}
-                onChange={(e) => setGroup(e.target.checked)}
-              >
-                {t("seo.group")}
-              </Checkbox>
+              <Space>
+                <Button
+                  type="primary"
+                  loading={busy === "research"}
+                  disabled={!configured || !paid || !!busy}
+                  onClick={research}
+                >
+                  {t("seo.runResearch")}
+                </Button>
+                <Text type="secondary">{t("seo.explicitOnly")}</Text>
+              </Space>
             </div>
-            <Checkbox
-              checked={paid}
-              onChange={(e) => setPaid(e.target.checked)}
-            >
-              {t("seo.confirmPaid")}
-            </Checkbox>
-            <Space>
-              <Button
-                type="primary"
-                loading={busy === "research"}
-                disabled={!configured || !paid || !!busy}
-                onClick={research}
-              >
-                {t("seo.runResearch")}
-              </Button>
-              <Text type="secondary">{t("seo.explicitOnly")}</Text>
-            </Space>
-          </div>
-        </Card>
+          </Card>
+        )}
         <Card size="small" title={t("seo.researchResults")}>
           <div className={styles.stack}>
             <div className={styles.toolbar}>
@@ -868,44 +872,50 @@ function ProjectWorkspace({
                   dataSource={displayRows}
                   columns={columns}
                   scroll={{ x: 860 }}
-                  rowSelection={{
-                    selectedRowKeys: selected,
-                    onChange: setSelected,
-                  }}
+                  rowSelection={
+                    readOnly
+                      ? undefined
+                      : { selectedRowKeys: selected, onChange: setSelected }
+                  }
                   pagination={{ pageSize: 20 }}
                   locale={{ emptyText: t("seo.emptyResults") }}
                 />
                 <div className={styles.toolbar}>
-                  <Select
-                    mode="tags"
-                    aria-label={t("seo.tags")}
-                    placeholder={t("seo.tags")}
-                    style={{ minWidth: 200 }}
-                    value={tags}
-                    onChange={setTags}
-                    maxCount={20}
-                  />
-                  <Select
-                    aria-label={t("seo.tagMode")}
-                    value={tagMode}
-                    onChange={setTagMode}
-                    options={[
-                      { value: "append", label: t("seo.append") },
-                      { value: "replace", label: t("seo.replace") },
-                    ]}
-                  />
-                  <Button
-                    loading={busy === "save"}
-                    disabled={
-                      !!busy ||
-                      !selected.length ||
-                      selected.length > 500 ||
-                      (tagMode === "replace" && !tags.some((tag) => tag.trim()))
-                    }
-                    onClick={save}
-                  >
-                    {t("seo.saveKeywords", { count: selected.length })}
-                  </Button>
+                  {!readOnly && (
+                    <>
+                      <Select
+                        mode="tags"
+                        aria-label={t("seo.tags")}
+                        placeholder={t("seo.tags")}
+                        style={{ minWidth: 200 }}
+                        value={tags}
+                        onChange={setTags}
+                        maxCount={20}
+                      />
+                      <Select
+                        aria-label={t("seo.tagMode")}
+                        value={tagMode}
+                        onChange={setTagMode}
+                        options={[
+                          { value: "append", label: t("seo.append") },
+                          { value: "replace", label: t("seo.replace") },
+                        ]}
+                      />
+                      <Button
+                        loading={busy === "save"}
+                        disabled={
+                          !!busy ||
+                          !selected.length ||
+                          selected.length > 500 ||
+                          (tagMode === "replace" &&
+                            !tags.some((tag) => tag.trim()))
+                        }
+                        onClick={save}
+                      >
+                        {t("seo.saveKeywords", { count: selected.length })}
+                      </Button>
+                    </>
+                  )}
                   {chatAgentId && (
                     <Button
                       disabled={!!busy || !runHasRows}

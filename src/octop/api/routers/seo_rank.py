@@ -7,6 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 
+from octop.api.common.seo_access import seo_read_only_guard
 from octop.api.deps import require_permission
 from octop.api.routers.seo import seo_owner, seo_service
 from octop.infra.seo.models import (
@@ -19,7 +20,7 @@ from octop.infra.seo.rank import SeoRankService
 from octop.infra.seo.service import SeoService
 from octop.infra.utils.locale import resolve_request_locale
 
-router = APIRouter(dependencies=[Depends(require_permission("seo"))])
+router = APIRouter(dependencies=[Depends(require_permission("seo")), Depends(seo_read_only_guard)])
 
 
 def rank_service(service: SeoService = Depends(seo_service)) -> SeoRankService:

@@ -110,7 +110,11 @@ vi.mock("../../../context/AgentContext", () => ({
 }));
 const admin = { id: 1, role: "admin" };
 const currentUser = vi.hoisted(() => ({
-  value: { id: 1, role: "admin" } as { id: number; role: string },
+  value: { id: 1, role: "admin" } as {
+    id: number;
+    role: string;
+    seo_read_only?: boolean;
+  },
 }));
 vi.mock("../../../hooks/useCurrentUser", () => ({
   useCurrentUser: () => currentUser.value,
@@ -248,6 +252,23 @@ describe("SEO native workflow", () => {
     ]) {
       expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
     }
+  });
+  it("hides research purchases and keyword saves from a read-only account", async () => {
+    currentUser.value = { id: 2, role: "01ROLE", seo_read_only: true };
+    vi.mocked(seoApi.runs).mockResolvedValue([summary(run)]);
+    setup();
+    expect(await screen.findByText("zero volume")).toBeVisible();
+    expect(screen.queryByText("seo.researchNew")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "seo.runResearch" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /seo\.saveKeywords/ }),
+    ).not.toBeInTheDocument();
+    // Saved reports stay in reach: the expert writes them for this account.
+    expect(
+      screen.getByRole("button", { name: "seo.generateReport" }),
+    ).toBeVisible();
   });
   it("only queries on explicit consent and submission; saves selected evidence then opens report chat", async () => {
     setup();
@@ -846,6 +867,37 @@ describe("site audit", () => {
     expect(await screen.findByText("seo.auditCancelling")).toBeVisible();
     expect(seoApi.startAudit).not.toHaveBeenCalled();
   });
+  it("shows audits to a read-only account without starting, cancelling, deleting or tracking", async () => {
+    vi.mocked(seoApi.audits).mockResolvedValue([audit]);
+    currentUser.value = { id: 2, role: "01ROLE", seo_read_only: true };
+    setup("/workbench/seo-workbench.main?project=p1&view=audit");
+    expect(await screen.findByText("Broken internal link")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /expand row/i }));
+    expect(
+      await screen.findByText("Point the link at a live URL."),
+    ).toBeVisible();
+    for (const name of [
+      "seo.auditStart",
+      "seo.auditDelete",
+      "seo.actions.track",
+    ]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    }
+    expect(
+      screen.getByRole("button", { name: "seo.auditReport" }),
+    ).toBeVisible();
+  });
+  it("keeps the audit controls for an account with full SEO access", async () => {
+    vi.mocked(seoApi.audits).mockResolvedValue([audit]);
+    currentUser.value = { id: 2, role: "01ROLE" };
+    setup("/workbench/seo-workbench.main?project=p1&view=audit");
+    expect(
+      await screen.findByRole("button", { name: "seo.auditStart" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "seo.auditDelete" }),
+    ).toBeVisible();
+  });
   it("says the server is restarting while polls fail and clears it once a poll answers", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     try {
@@ -997,6 +1049,24 @@ describe("search performance", () => {
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "seo.gscConnectAnother" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("lets a read-only account query a bound property but never list, bind or unbind", async () => {
+    currentUser.value = { id: 2, role: "01ROLE", seo_read_only: true };
+    vi.mocked(seoApi.gsc).mockResolvedValue({ connection });
+    setup("/workbench/seo-workbench.main?project=p1&view=search");
+    expect(await screen.findByText("top query")).toBeVisible();
+    expect(seoApi.gscReport).toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: "seo.gscUnbind" }),
+    ).not.toBeInTheDocument();
+    // GA4 is unbound here: no property list is fetched and no picker shows.
+    await waitFor(() => expect(seoApi.ga4).toHaveBeenCalled());
+    expect(seoApi.ga4Properties).not.toHaveBeenCalled();
+    expect(seoApi.gscSites).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: "seo.ga4Bind" }),
     ).not.toBeInTheDocument();
   });
 

@@ -314,10 +314,54 @@ def _page(items: list[Any], offset: int, key: str, head: dict[str, Any] | None =
     return _fit(build, _PAGE_ROWS)
 
 
+# What an expert of a read-only account (``seo_access=read_only``) gets: reads, the Google
+# queries, the live page inspection and saving reports. Nothing that buys or changes data.
+READ_ONLY_TOOLS = frozenset(
+    {
+        "seo_get_workflow",
+        "seo_get_project_context",
+        "seo_get_report_context",
+        "seo_prepare_report",
+        "seo_read_report_evidence",
+        "seo_save_evidence_report",
+        "seo_save_report",
+        "seo_list_reports",
+        "seo_list_actions",
+        "seo_get_action_history",
+        "seo_list_saved_keywords",
+        "seo_list_research_runs",
+        "seo_list_research_rows",
+        "seo_list_serps",
+        "seo_get_serp",
+        "seo_list_competitor_lookups",
+        "seo_get_competitor_lookup",
+        "seo_list_rank_trackers",
+        "seo_get_rank_results",
+        "seo_get_rank_history",
+        "seo_list_ai_prompts",
+        "seo_get_ai_visibility",
+        "seo_get_ai_answer",
+        "seo_list_ai_lookups",
+        "seo_get_ai_lookup",
+        "seo_list_audits",
+        "seo_get_audit_issues",
+        "seo_get_audit_pages",
+        "seo_gsc_performance",
+        "seo_gsc_inspect_urls",
+        "seo_ga4_overview",
+        "seo_ga4_report",
+        "seo_inspect_page",
+    }
+)
+
+
 def build_seo_tools(
-    service: SeoService, bound_agent_id: str, thread_repo: ThreadRepo
+    service: SeoService, bound_agent_id: str, thread_repo: ThreadRepo, *, read_only: bool = False
 ) -> list[StructuredTool]:
-    """Bind identity outside model arguments and revalidate it after every resume."""
+    """Bind identity outside model arguments and revalidate it after every resume.
+
+    ``read_only`` keeps only ``READ_ONLY_TOOLS``.
+    """
     from octop.infra.seo import proposals  # noqa: PLC0415
     from octop.infra.seo.ai_visibility import SeoAiService  # noqa: PLC0415
     from octop.infra.seo.audit.inspect import trim_texts  # noqa: PLC0415
@@ -1578,4 +1622,5 @@ def build_seo_tools(
     return [
         StructuredTool.from_function(coroutine=fn, name=name, description=description)
         for name, fn, description in definitions
+        if not read_only or name in READ_ONLY_TOOLS
     ]

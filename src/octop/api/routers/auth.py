@@ -31,6 +31,7 @@ from octop.infra.users.permissions import effective_permissions
 from octop.infra.users.resource_policy import (
     role_default_published_experts,
     role_hidden_expert_tabs,
+    role_seo_read_only,
     role_visible_nav,
 )
 from octop.infra.utils.locale import normalize_locale
@@ -57,6 +58,9 @@ def me_payload(user: Any, server: Any) -> dict[str, Any]:
     payload = _user_json(user, locale=user.locale)
     payload["visible_nav"] = role_visible_nav(server.services.db, user)
     payload["hidden_expert_tabs"] = role_hidden_expert_tabs(server.services.db, user)
+    payload["seo_read_only"] = not user.is_admin and role_seo_read_only(
+        server.services.db, str(user.role)
+    )
     # The role's first template is the expert the dashboard opens chat on.
     templates = role_default_published_experts(server.services.db, str(user.role))
     payload["default_published_expert"] = templates[0] if templates else None

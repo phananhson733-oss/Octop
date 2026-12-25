@@ -9,6 +9,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from octop.api.common.public_base import resolve_public_base
+from octop.api.common.seo_access import seo_read_only_guard
 from octop.api.deps import get_server, require_admin, require_permission
 from octop.api.routers.seo import seo_owner, seo_service
 from octop.infra.seo.google.service import SeoGoogleService
@@ -26,7 +27,7 @@ from octop.infra.seo.service import SeoService
 from octop.infra.server import OctopServer
 from octop.infra.users.identity import User
 
-router = APIRouter(dependencies=[Depends(require_permission("seo"))])
+router = APIRouter(dependencies=[Depends(require_permission("seo")), Depends(seo_read_only_guard)])
 # Google's redirect after consent carries no JWT; the state it brings back names the admin.
 callback_router = APIRouter()
 

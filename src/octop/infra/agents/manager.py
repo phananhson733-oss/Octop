@@ -5753,9 +5753,20 @@ class AgentManager:
             # An admin's expert bound to a project, or an seo-permission account's copy of
             # it; an owner who loses admin or the permission loses the tools.
             if seo_project_for_agent(self._repos, row) is not None:
+                from octop.infra.users.resource_policy import (  # noqa: PLC0415
+                    role_seo_read_only,
+                )
+
                 seo_service = SeoService(self._repos)
+                seo_owner = self._repos.user_repo.get(row.user_id)
                 merged_tools.extend(
-                    build_seo_tools(seo_service, row.agent_id, self._repos.thread_repo)
+                    build_seo_tools(
+                        seo_service,
+                        row.agent_id,
+                        self._repos.thread_repo,
+                        read_only=seo_owner is None
+                        or role_seo_read_only(self._repos.db, str(seo_owner.role)),
+                    )
                 )
         # agent_list / ask_agent: PeerAgentMiddleware (team_enabled=True), not config.tools.
 

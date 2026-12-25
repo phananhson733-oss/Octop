@@ -31,6 +31,7 @@ import { apiErrorMessage } from "../../../utils/apiError";
 import { attemptKey } from "./attemptKey";
 import { safeHttpUrl } from "./SerpPanel";
 import { AskExpertButton } from "./AskExpert";
+import { useSeoReadOnly } from "./useSeoReadOnly";
 import styles from "./index.module.less";
 
 const { Text } = Typography;
@@ -275,6 +276,7 @@ export function RankTrackingPanel({
 }) {
   const { t } = useTranslation();
   const timeZone = useServerTimezone();
+  const readOnly = useSeoReadOnly();
   const [trackers, setTrackers] = useState<RankTrackerSummary[]>();
   const [trackerId, setTrackerId] = useState<string>();
   const [compare, setCompare] = useState<RankCompare>("7d");
@@ -411,9 +413,11 @@ export function RankTrackingPanel({
                 }))}
               />
             )}
-            <Button onClick={() => setCreating((value) => !value)}>
-              {t("seo.rankNew")}
-            </Button>
+            {!readOnly && (
+              <Button onClick={() => setCreating((value) => !value)}>
+                {t("seo.rankNew")}
+              </Button>
+            )}
           </div>
           {creating && (
             <NewTracker
@@ -437,7 +441,7 @@ export function RankTrackingPanel({
                 <Select
                   aria-label={t("seo.rankDevices")}
                   value={tracker.devices}
-                  disabled={!!busy}
+                  disabled={readOnly || !!busy}
                   onChange={(devices) =>
                     act("settings", async () =>
                       show(
@@ -457,7 +461,7 @@ export function RankTrackingPanel({
                 <Select
                   aria-label={t("seo.rankDepth")}
                   value={tracker.depth}
-                  disabled={!!busy}
+                  disabled={readOnly || !!busy}
                   onChange={(depth) =>
                     act("settings", async () =>
                       show(
@@ -483,55 +487,66 @@ export function RankTrackingPanel({
                     label: t(`seo.rankCompare_${value}`),
                   }))}
                 />
-                <Popconfirm
-                  title={t("seo.rankCheck")}
-                  description={t("seo.rankPaidConfirm", {
-                    checks:
-                      tracker.keyword_count * shown(tracker.devices).length,
-                    cost: usd(tracker.estimate_usd),
-                  })}
-                  okText={t("seo.serpConfirmBuy")}
-                  cancelText={t("seo.cancel")}
-                  onConfirm={() => act("check", check)}
-                  disabled={
-                    !configured || running || !tracker.keyword_count || !!busy
-                  }
-                >
-                  <Button
-                    type="primary"
-                    loading={busy === "check"}
-                    disabled={!configured || running || !tracker.keyword_count}
-                  >
-                    {t("seo.rankCheck")}
-                  </Button>
-                </Popconfirm>
-                <Text type="secondary">
-                  {t("seo.rankEstimate", { cost: usd(tracker.estimate_usd) })}
-                </Text>
-                <Popconfirm
-                  title={t("seo.rankDeleteConfirm")}
-                  okText={t("seo.rankDelete")}
-                  cancelText={t("seo.cancel")}
-                  onConfirm={() =>
-                    act("delete", async () => {
-                      await seoApi.deleteRankTracker(
-                        projectId,
-                        tracker.tracker_id,
-                      );
-                      const rest = (trackers ?? []).filter(
-                        (item) => item.tracker_id !== tracker.tracker_id,
-                      );
-                      setTrackers(rest);
-                      setTrackerId(rest[0]?.tracker_id);
-                      setResults(undefined);
-                    })
-                  }
-                  disabled={running || !!busy}
-                >
-                  <Button danger disabled={running}>
-                    {t("seo.rankDelete")}
-                  </Button>
-                </Popconfirm>
+                {!readOnly && (
+                  <>
+                    <Popconfirm
+                      title={t("seo.rankCheck")}
+                      description={t("seo.rankPaidConfirm", {
+                        checks:
+                          tracker.keyword_count * shown(tracker.devices).length,
+                        cost: usd(tracker.estimate_usd),
+                      })}
+                      okText={t("seo.serpConfirmBuy")}
+                      cancelText={t("seo.cancel")}
+                      onConfirm={() => act("check", check)}
+                      disabled={
+                        !configured ||
+                        running ||
+                        !tracker.keyword_count ||
+                        !!busy
+                      }
+                    >
+                      <Button
+                        type="primary"
+                        loading={busy === "check"}
+                        disabled={
+                          !configured || running || !tracker.keyword_count
+                        }
+                      >
+                        {t("seo.rankCheck")}
+                      </Button>
+                    </Popconfirm>
+                    <Text type="secondary">
+                      {t("seo.rankEstimate", {
+                        cost: usd(tracker.estimate_usd),
+                      })}
+                    </Text>
+                    <Popconfirm
+                      title={t("seo.rankDeleteConfirm")}
+                      okText={t("seo.rankDelete")}
+                      cancelText={t("seo.cancel")}
+                      onConfirm={() =>
+                        act("delete", async () => {
+                          await seoApi.deleteRankTracker(
+                            projectId,
+                            tracker.tracker_id,
+                          );
+                          const rest = (trackers ?? []).filter(
+                            (item) => item.tracker_id !== tracker.tracker_id,
+                          );
+                          setTrackers(rest);
+                          setTrackerId(rest[0]?.tracker_id);
+                          setResults(undefined);
+                        })
+                      }
+                      disabled={running || !!busy}
+                    >
+                      <Button danger disabled={running}>
+                        {t("seo.rankDelete")}
+                      </Button>
+                    </Popconfirm>
+                  </>
+                )}
               </div>
               {run?.status === "running" ? (
                 <Space wrap>
@@ -585,41 +600,45 @@ export function RankTrackingPanel({
               ) : (
                 <Text type="secondary">{t("seo.rankNever")}</Text>
               )}
-              <Input.TextArea
-                aria-label={t("seo.rankAddKeywords")}
-                value={text}
-                onChange={(event) => setText(event.target.value)}
-                placeholder={t("seo.rankKeywords")}
-                autoSize={{ minRows: 2, maxRows: 6 }}
-              />
-              <div className={styles.toolbar}>
-                <Button
-                  loading={busy === "add"}
-                  disabled={!keywords.length || !!busy}
-                  onClick={() =>
-                    act("add", async () => {
-                      await seoApi.addRankKeywords(
-                        projectId,
-                        tracker.tracker_id,
-                        keywords,
-                      );
-                      setText("");
-                      await reload(tracker.tracker_id);
-                    })
-                  }
-                >
-                  {t("seo.rankAddKeywords")}
-                </Button>
-                <Button onClick={() => act("saved", fillSaved)}>
-                  {t("seo.lookupUseSaved")}
-                </Button>
-                <Text type="secondary">
-                  {t("seo.rankKeywordCount", {
-                    count: tracker.keyword_count,
-                    max: MAX_KEYWORDS,
-                  })}
-                </Text>
-              </div>
+              {!readOnly && (
+                <>
+                  <Input.TextArea
+                    aria-label={t("seo.rankAddKeywords")}
+                    value={text}
+                    onChange={(event) => setText(event.target.value)}
+                    placeholder={t("seo.rankKeywords")}
+                    autoSize={{ minRows: 2, maxRows: 6 }}
+                  />
+                  <div className={styles.toolbar}>
+                    <Button
+                      loading={busy === "add"}
+                      disabled={!keywords.length || !!busy}
+                      onClick={() =>
+                        act("add", async () => {
+                          await seoApi.addRankKeywords(
+                            projectId,
+                            tracker.tracker_id,
+                            keywords,
+                          );
+                          setText("");
+                          await reload(tracker.tracker_id);
+                        })
+                      }
+                    >
+                      {t("seo.rankAddKeywords")}
+                    </Button>
+                    <Button onClick={() => act("saved", fillSaved)}>
+                      {t("seo.lookupUseSaved")}
+                    </Button>
+                    <Text type="secondary">
+                      {t("seo.rankKeywordCount", {
+                        count: tracker.keyword_count,
+                        max: MAX_KEYWORDS,
+                      })}
+                    </Text>
+                  </div>
+                </>
+              )}
               <Table<RankRow>
                 size="small"
                 rowKey="keyword_id"
@@ -662,25 +681,27 @@ export function RankTrackingPanel({
                         <Button size="small" onClick={() => setHistoryRow(row)}>
                           {t("seo.rankHistory")}
                         </Button>
-                        <Popconfirm
-                          title={t("seo.rankRemoveConfirm")}
-                          okText={t("seo.rankRemove")}
-                          cancelText={t("seo.cancel")}
-                          onConfirm={() =>
-                            act("remove", async () => {
-                              await seoApi.removeRankKeyword(
-                                projectId,
-                                tracker.tracker_id,
-                                row.keyword_id,
-                              );
-                              await reload(tracker.tracker_id);
-                            })
-                          }
-                        >
-                          <Button size="small" disabled={!!busy}>
-                            {t("seo.rankRemove")}
-                          </Button>
-                        </Popconfirm>
+                        {!readOnly && (
+                          <Popconfirm
+                            title={t("seo.rankRemoveConfirm")}
+                            okText={t("seo.rankRemove")}
+                            cancelText={t("seo.cancel")}
+                            onConfirm={() =>
+                              act("remove", async () => {
+                                await seoApi.removeRankKeyword(
+                                  projectId,
+                                  tracker.tracker_id,
+                                  row.keyword_id,
+                                );
+                                await reload(tracker.tracker_id);
+                              })
+                            }
+                          >
+                            <Button size="small" disabled={!!busy}>
+                              {t("seo.rankRemove")}
+                            </Button>
+                          </Popconfirm>
+                        )}
                       </Space>
                     ),
                   },
