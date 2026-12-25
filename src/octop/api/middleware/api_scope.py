@@ -201,7 +201,11 @@ def attachment_allows(
 
 
 def _attachment_path(raw: str) -> bool:
-    if ":" in raw or raw.startswith(("/", "\\")) or not raw.isprintable():
+    if (
+        ":" in raw
+        or raw.startswith(("/", "\\"))
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+    ):
         return False
     parts = raw.replace("\\", "/").split("/")
     return (

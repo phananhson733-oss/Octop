@@ -187,6 +187,8 @@ def test_consultant_attachments_are_its_agents_inbound_and_outbound_files():
         "consultant", "GET", preview, "source=inbound%2Fshot.png&mime_type=image%2Fpng", owns
     )
     assert allowed("consultant", "GET", download, "path=outbound/report.pdf", owns)
+    # Upload names keep no-break spaces and emoji joiners.
+    assert allowed("consultant", "GET", download, "path=inbound/a%C2%A0b%E2%80%8Dc.png", owns)
     for query in (
         "path=SOUL.md",
         "path=inbound",
